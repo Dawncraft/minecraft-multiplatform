@@ -48,4 +48,17 @@ class RuntimeClasspathsTest {
             assertEquals("META-INF/MANIFEST.MF", opened.entries().nextElement().name)
         }
     }
+
+    @Test
+    fun `argfile escapes backslashes and quotes while preserving spaces`() {
+        val a = tmp.newFile("knot-loader.jar")
+        val b = File(tmp.newFolder("dir with spaces"), "client.jar").apply { writeText("x") }
+        val content = RuntimeClasspaths.argFileContentFor(listOf(a, b))
+        assertTrue("argfile must declare -cp flag", content.startsWith("-cp \"") && content.endsWith("\"\n"))
+        val expectedJoined = listOf(a.absolutePath, b.absolutePath)
+            .joinToString(File.pathSeparator)
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        assertEquals("-cp \"$expectedJoined\"\n", content)
+    }
 }

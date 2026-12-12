@@ -28,6 +28,7 @@ internal object MmpRepositories {
                         repos.maven {
                             name = "MmpProjectSynthetic"
                             url = projRepo.toURI()
+                            content { includeVersion(SyntheticRepo.GROUP, SyntheticRepo.MOD, model.modStubVersion) }
                         }
                     }
                 }

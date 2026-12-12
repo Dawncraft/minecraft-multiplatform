@@ -29,6 +29,8 @@ class SmokeTest {
         assertEquals(TaskOutcome.SUCCESS, result.task(":assemble")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, result.task(":check")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, result.task(":mmpCheckSideIsolation")?.outcome)
+        assertTrue("KGP duplicate jvm() target error must be suppressed, got:\n${result.output}", !result.output.contains("Kotlin Target Already Declared"))
+        assertTrue("KGP internal properties warning must be suppressed, got:\n${result.output}", !result.output.contains("Usage of Internal Kotlin Gradle Plugin Properties Detected"))
 
         val libs = projectDir.resolve("build/libs").listFiles().orEmpty().map { it.name }
         assertTrue("fabric jar missing, got: $libs", libs.any { it.contains("-fabric-") })
@@ -342,8 +344,14 @@ class SmokeTest {
         )
         writeModDescriptors(projectDir, "at_aw_mod")
 
-        val result = runner(projectDir, "assemble", "check", "--stacktrace", "--console=plain").build()
-        assertEquals(TaskOutcome.SUCCESS, result.task(":assemble")?.outcome)
+        val first = runner(projectDir, "--configuration-cache", "assemble", "check", "--stacktrace", "--console=plain").build()
+        assertEquals(TaskOutcome.SUCCESS, first.task(":assemble")?.outcome)
+        // First run materializes project-local transformed repositories under build/mmp; subsequent steady-state runs reuse the cache.
+        val second = runner(projectDir, "--configuration-cache", "assemble", "check", "--stacktrace", "--console=plain").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, second.task(":assemble")?.outcome)
+        val third = runner(projectDir, "--configuration-cache", "assemble", "check", "--stacktrace", "--console=plain").build()
+        assertEquals(TaskOutcome.UP_TO_DATE, third.task(":assemble")?.outcome)
+        assertTrue("expected configuration cache reuse, got:\n${third.output}", third.output.contains("Reusing configuration cache"))
 
         val libs = projectDir.resolve("build/libs").listFiles().orEmpty().map { it.name }
         ZipFile(jar(projectDir, libs, "-fabric-")).use { zip ->
@@ -446,12 +454,28 @@ class SmokeTest {
                     doLast {
                         val fabClient = tasks.named("fabricRunClient", JavaExec::class.java).get()
                         check("-Dcustom.fabric=1" in fabClient.jvmArgs)
+                        check(fabClient.classpath.isEmpty)
+                        check(fabClient.allJvmArgs.any { it.startsWith("@") && it.endsWith("fabricRunClient.args") })
                         check(fabClient.environment["FAB_ENV"] == "yes")
                         check(tasks.findByName("fabricRunServer") == null)
 
                         val fabDatagen = tasks.named("fabricRunDatagen", JavaExec::class.java).get()
                         check(fabDatagen.jvmArgs.any { it == "-Dfabric-api.datagen" })
                         check(fabDatagen.jvmArgs.any { it.startsWith("-Dfabric-api.datagen.output-dir=") })
+                        check(fabDatagen.allJvmArgs.any { it.startsWith("@") && it.endsWith("fabricRunDatagen.args") })
+
+                        val forgeClient = tasks.named("forgeRunClient", JavaExec::class.java).get()
+                        check(forgeClient.classpath.isEmpty)
+                        check(forgeClient.allJvmArgs.any { it.startsWith("@") && it.endsWith("forgeRunClient.args") })
+                        check(forgeClient.systemProperties["net.minecraftforge.launcher.skip.assets"] == "true")
+                        check(forgeClient.taskDependencies.getDependencies(forgeClient).any { it.name == "mmpDownloadAssets" })
+
+                        val forgeServer = tasks.named("forgeRunServer", JavaExec::class.java).get()
+                        check(forgeServer.systemProperties["terminal.jline"] == "false")
+
+                        val neoClient = tasks.named("neoforgeRunClient", JavaExec::class.java).get()
+                        check(neoClient.classpath.isEmpty)
+                        check(neoClient.allJvmArgs.any { it.startsWith("@") && it.endsWith("neoforgeRunClient.args") })
 
                         val paperServer = tasks.named("paperRunServer", JavaExec::class.java).get()
                         check(paperServer.workingDir.name == "custom-paper")

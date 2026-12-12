@@ -29,12 +29,6 @@ internal object NeoForgePlatform {
 
         val refresh = model.refreshMeta
         val metaDir = model.caches.metaDir
-        val mavenBase = "https://maven.neoforged.net/releases/net/neoforged/neoforge/$neoforgeVersion"
-        fun fetchModdevJson(): String = FileDownloads.fetchTextCached(
-            "$mavenBase/neoforge-$neoforgeVersion-moddev-config.json",
-            metaDir,
-            refresh,
-        )
 
         val upstreamJars = MixinSupport.resolveUserModDependencyJars(project, PlatformId.NEOFORGE)
         val upstreamAt = UpstreamAccessScanner.scanFmlAccessTransformers(upstreamJars)
@@ -109,7 +103,9 @@ internal object NeoForgePlatform {
             isCanBeConsumed = false
             isCanBeResolved = true
             withDependencies {
-                FmlConfigMeta.parseModdevLibraries(fetchModdevJson()).forEach { add(project.dependencies.create(it)) }
+                FmlConfigMeta.parseModdevLibraries(fetchModdevJson(neoforgeVersion, metaDir, refresh)).forEach {
+                    add(project.dependencies.create(it))
+                }
             }
         }
 
@@ -189,6 +185,7 @@ internal object NeoForgePlatform {
         }
 
         val runGameClasspath = project.files(universalConfig, distJarFile, moddevLibs).builtBy(distManifestTask)
+        val moddevAgentClasspath = project.files(moddevLibs)
         val clientRuntimeLibs = requireNotNull(vanilla.clientRuntimeLibs)
         val assetsTask = requireNotNull(vanilla.assetsTask)
         val compilation = target.compilations.getByName("main")
@@ -216,7 +213,7 @@ internal object NeoForgePlatform {
             val spec = runs.specOrNull(runName)
             ctx.recordRunTask(taskName)
 
-            val wrappedClasspath = RuntimeClasspaths.wrap(
+            val preparedClasspath = RuntimeClasspaths.prepareArgFile(
                 project,
                 taskName,
                 project.files(runGameClasspath, clientRuntimeLibs, compilation.runtimeDependencyFiles, modOutputs),
@@ -232,6 +229,10 @@ internal object NeoForgePlatform {
             val resourcesDir = compilation.output.resourcesDir
             val mojangMeta = vanilla.mojangMeta
             val caches = model.caches
+            val mainClassProvider = project.provider {
+                FmlConfigMeta.parseRun(fetchModdevJson(neoforgeVersion, metaDir, refresh), runName)?.main
+                    ?: error("NeoForge moddev-config.json ($neoforgeVersion) missing '$runName' run")
+            }
 
             project.tasks.register(taskName, JavaExec::class.java) {
                 group = "mmp"
@@ -242,30 +243,25 @@ internal object NeoForgePlatform {
                 doFirst {
                     PlatformContext.prepareRunDir(dir, writeEula = writeEula)
                     PlatformContext.copyDevPluginFiles(devPlugins, dir.resolve("mods"))
-                    FmlConfigMeta.parseRun(fetchModdevJson(), runName)?.let { template ->
+                    FmlConfigMeta.parseRun(fetchModdevJson(neoforgeVersion, metaDir, refresh), runName)?.let { template ->
                         PlatformContext.applyTemplateEnv(this as JavaExec, template.env, emptyMap(), userEnvKeys)
                     }
                     val roots = classesDirs.files + resourcesDir
                     environment("MOD_CLASSES", roots.joinToString(File.pathSeparator) { "$modId%%${it.absolutePath}" })
                 }
-                mainClass.set(
-                    project.provider {
-                        FmlConfigMeta.parseRun(fetchModdevJson(), runName)?.main
-                            ?: error("NeoForge moddev-config.json ($neoforgeVersion) missing '$runName' run")
-                    }
-                )
-                classpath(wrappedClasspath)
+                mainClass.set(mainClassProvider)
+                preparedClasspath.attachTo(this)
                 jvmArgs(baseFmlJvmArgs)
-                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(moddevLibs))
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, moddevAgentClasspath)
                 jvmArgumentProviders.add(
                     CommandLineArgumentProvider {
-                        val template = FmlConfigMeta.parseRun(fetchModdevJson(), runName)
+                        val template = FmlConfigMeta.parseRun(fetchModdevJson(neoforgeVersion, metaDir, refresh), runName)
                         template?.jvmArgs.orEmpty() + template?.props.orEmpty().map { (k, v) -> "-D$k=$v" }
                     }
                 )
                 argumentProviders.add(
                     CommandLineArgumentProvider {
-                        val template = FmlConfigMeta.parseRun(fetchModdevJson(), runName)
+                        val template = FmlConfigMeta.parseRun(fetchModdevJson(neoforgeVersion, metaDir, refresh), runName)
                             ?: error("NeoForge moddev-config.json ($neoforgeVersion) missing '$runName' run")
                         val info = mojangMeta.versionInfo
                         val vars = mapOf(
@@ -290,4 +286,11 @@ internal object NeoForgePlatform {
         registerRun("neoforgeRunServerData", "serverData", needsAssets = false, defaultWriteEula = false, defaultEnabled = false)
         registerRun("neoforgeRunGameTestServer", "gameTestServer", needsAssets = false, defaultWriteEula = true, defaultEnabled = false)
     }
+
+    private fun fetchModdevJson(neoforgeVersion: String, metaDir: File, refresh: Boolean): String =
+        FileDownloads.fetchTextCached(
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/$neoforgeVersion/neoforge-$neoforgeVersion-moddev-config.json",
+            metaDir,
+            refresh,
+        )
 }

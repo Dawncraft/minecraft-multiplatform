@@ -27,6 +27,11 @@ class MmpPlugin : Plugin<Project> {
         if (!project.hasProperty("kotlin.mpp.applyDefaultHierarchyTemplate")) {
             project.extensions.extraProperties.set("kotlin.mpp.applyDefaultHierarchyTemplate", "false")
         }
+        appendKgpCsvProperty(
+            project,
+            "kotlin.suppressGradlePluginWarnings",
+            listOf("KotlinTargetAlreadyDeclaredWarning"),
+        )
 
         // Register before applying KGP so targets exist before KGP's own afterEvaluate finalizer runs.
         lateinit var extension: MinecraftExtension
@@ -34,6 +39,7 @@ class MmpPlugin : Plugin<Project> {
 
         project.pluginManager.apply("org.jetbrains.kotlin.multiplatform")
         val kotlin = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
+        suppressKgpDuplicateTargetDiagnostic(project, kotlin)
         extension = project.extensions.create("minecraft", MinecraftExtension::class.java, project)
         extension.onPlatformEnabled = { platform -> SourceSetGraph.ensureBranch(kotlin, platform) }
         KotlinPackaging.precreateConfigurations(project)
@@ -75,5 +81,35 @@ class MmpPlugin : Plugin<Project> {
         MixinSupport.wireSharedModJava(project, kotlin, model)
         MixinSupport.wireMixinManifestsAndChecks(project, model)
         ToolingTasks.registerIdeRuns(project, ctx.registeredRunTasks)
+    }
+
+    private fun appendKgpCsvProperty(project: Project, key: String, additions: List<String>) {
+        val existing = project.findProperty(key)?.toString()
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        val merged = (existing + additions).distinct().joinToString(",")
+        project.extensions.extraProperties.set(key, merged)
+    }
+
+    /**
+     * Suppresses KGP's `KotlinTargetAlreadyDeclaredError` directly on the project's ToolingDiagnosticsContext
+     * so multiple named `jvm(...)` platform targets do not log a false configuration error or trigger KGP's
+     * internal-properties usage warning.
+     */
+    private fun suppressKgpDuplicateTargetDiagnostic(project: Project, kotlin: KotlinMultiplatformExtension) {
+        runCatching {
+            val cl = kotlin.javaClass.classLoader
+            val ctxKt = cl.loadClass("org.jetbrains.kotlin.gradle.plugin.diagnostics.ToolingDiagnosticsContextKt")
+            val ctx = ctxKt.getMethod("getToolingDiagnosticsContext", Project::class.java).invoke(null, project)
+            val options = ctx.javaClass.getMethod("getRenderingOptions").invoke(ctx)
+            val field = options.javaClass.getDeclaredField("suppressedErrorIds").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val current = field.get(options) as? List<String> ?: emptyList()
+            if ("KotlinTargetAlreadyDeclaredError" !in current) {
+                field.set(options, current + "KotlinTargetAlreadyDeclaredError")
+            }
+        }
     }
 }

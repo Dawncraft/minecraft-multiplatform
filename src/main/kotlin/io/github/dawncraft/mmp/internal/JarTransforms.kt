@@ -8,10 +8,15 @@ import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.attributes.Usage
 import org.gradle.api.attributes.java.TargetJvmEnvironment
 import org.gradle.api.file.FileCollection
+import org.gradle.api.file.RegularFile
 import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.process.CommandLineArgumentProvider
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import java.io.File
+import java.nio.charset.Charset
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.jar.Attributes
@@ -196,8 +201,56 @@ internal object SyntheticRepo {
     }
 }
 
-// Collapses long launch classpaths into a single manifest Class-Path jar to stay under Windows ~32k CreateProcess limit.
+// Collapses long launch classpaths to stay under Windows ~32k CreateProcess limit.
+// Prefer configureArgFile for JVM 9+ launches so launchers scanning java.class.path directly (Fabric Knot, ForgeBootstrap)
+// still observe real JAR/directory paths rather than a single wrapper jar.
 internal object RuntimeClasspaths {
+
+    private val ARGFILE_CHARSET: Charset by lazy {
+        runCatching { Charset.forName(System.getProperty("native.encoding")) }
+            .getOrElse { Charset.defaultCharset() }
+    }
+
+    data class PreparedArgFile(
+        val writeTask: TaskProvider<Task>,
+        val jvmArgProvider: CommandLineArgumentProvider,
+    ) {
+        fun attachTo(task: JavaExec) {
+            task.dependsOn(writeTask)
+            task.jvmArgumentProviders.add(jvmArgProvider)
+        }
+    }
+
+    fun prepareArgFile(project: Project, name: String, files: FileCollection): PreparedArgFile {
+        val argFile = project.layout.buildDirectory.file("mmp/classpath/$name.args")
+        val writeTask: TaskProvider<Task> = project.tasks.register(
+            "mmp${name.replaceFirstChar { it.uppercase() }}ClasspathArgFile"
+        ) {
+            group = "mmp"
+            inputs.files(files)
+            outputs.file(argFile)
+            doLast {
+                val content = argFileContentFor(files.files)
+                atomicWrite(argFile.get().asFile) { tmp ->
+                    tmp.writeText(content, ARGFILE_CHARSET)
+                }
+            }
+        }
+        return PreparedArgFile(writeTask, ArgFileJvmProvider(argFile))
+    }
+
+    private class ArgFileJvmProvider(
+        private val argFile: Provider<RegularFile>,
+    ) : CommandLineArgumentProvider {
+        override fun asArguments(): Iterable<String> = listOf("@${argFile.get().asFile.absolutePath}")
+    }
+
+    fun argFileContentFor(entries: Iterable<File>): String {
+        val joined = entries.joinToString(File.pathSeparator) { it.absolutePath }
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        return "-cp \"$joined\"\n"
+    }
 
     fun wrap(project: Project, name: String, files: FileCollection): FileCollection {
         val wrapper = project.layout.buildDirectory.file("mmp/classpath/$name.jar")

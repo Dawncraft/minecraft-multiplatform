@@ -45,20 +45,21 @@ internal object FabricPlatform {
             val mergedSpec = ownSpec.merge(upstreamSpec)
             val extraKeys = if (upstreamSpec.isEmpty) emptyList() else listOf(upstreamSpec.toAccessWidenerOrClassTweakerText())
             val hash = JarBytecodeTransformer.computeHash(model.mcVersion, accessFiles, extraKeys)
+            val joinedJar = vanilla.joinedJar
             val widenedJar = File(model.projectMmpBuildDir, "transformed/fabric-$hash/joined-${model.mcVersion}-widened.jar")
             val transformTask = project.tasks.register("mmpFabricTransformGame") {
                 group = "mmp"
                 dependsOn(vanilla.prepareTask)
                 inputs.files(accessFiles)
                 if (extraKeys.isNotEmpty()) inputs.property("upstreamAw", extraKeys.single())
-                inputs.file(vanilla.joinedJar)
+                inputs.file(joinedJar)
                 outputs.file(widenedJar)
                 doLast {
-                    JarBytecodeTransformer.applyClassTweaker(vanilla.joinedJar, widenedJar, mergedSpec)
+                    JarBytecodeTransformer.applyClassTweaker(joinedJar, widenedJar, mergedSpec)
                 }
             }
-            if (System.getProperty("idea.sync.active") == "true" && vanilla.joinedJar.isFile && !widenedJar.isFile) {
-                JarBytecodeTransformer.applyClassTweaker(vanilla.joinedJar, widenedJar, mergedSpec)
+            if (System.getProperty("idea.sync.active") == "true" && joinedJar.isFile && !widenedJar.isFile) {
+                JarBytecodeTransformer.applyClassTweaker(joinedJar, widenedJar, mergedSpec)
             }
 
             if (accessFiles.isNotEmpty()) {
@@ -99,6 +100,7 @@ internal object FabricPlatform {
 
         val compilation = target.compilations.getByName("main")
         val modOutputs = ctx.modOutputs(target)
+        val loaderAgentClasspath = project.files(loaderProfileLibs)
         val runs = model.runsFor(PlatformId.FABRIC)
 
         if (runs.isEnabled("server", defaultEnabled = true)) {
@@ -108,6 +110,11 @@ internal object FabricPlatform {
             val dir = ctx.runDir("fabric-server", spec)
             val writeEula = ctx.effectiveEula(defaultWriteEula = true, spec)
             val devPlugins = spec?.devPlugins
+            val serverClasspath = RuntimeClasspaths.prepareArgFile(
+                project,
+                taskName,
+                project.files(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar)),
+            )
             project.tasks.register(taskName, JavaExec::class.java) {
                 group = "mmp"
                 dependsOn(vanilla.prepareTask, compilation.compileAllTaskName)
@@ -118,10 +125,10 @@ internal object FabricPlatform {
                     PlatformContext.copyDevPluginFiles(devPlugins, dir.resolve("mods"))
                 }
                 mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotServer")
-                classpath(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar))
+                serverClasspath.attachTo(this)
                 jvmArgs("-Dfabric.development=true", "-Dfabric.side=server")
                 args("nogui")
-                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(loaderProfileLibs))
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, loaderAgentClasspath)
                 ctx.applyRunOverrides(this, spec)
             }
         }
@@ -140,7 +147,7 @@ internal object FabricPlatform {
             val caches = model.caches
             val mojangMeta = vanilla.mojangMeta
 
-            val wrappedClientClasspath = RuntimeClasspaths.wrap(
+            val clientClasspath = RuntimeClasspaths.prepareArgFile(
                 project,
                 taskName,
                 project.files(
@@ -163,10 +170,10 @@ internal object FabricPlatform {
                     PlatformContext.extractNatives(clientRuntimeLibs, nativesDir)
                 }
                 mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotClient")
-                classpath(wrappedClientClasspath)
+                clientClasspath.attachTo(this)
                 jvmArgs("-Dfabric.development=true", "-Dfabric.side=client")
                 jvmArgs("-Djava.library.path=${nativesDir.absolutePath}")
-                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(loaderProfileLibs))
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, loaderAgentClasspath)
                 argumentProviders.add(
                     CommandLineArgumentProvider {
                         val info = mojangMeta.versionInfo
@@ -189,6 +196,12 @@ internal object FabricPlatform {
             ctx.recordRunTask(taskName)
             val dir = ctx.runDir("fabric-datagen", spec)
             val outDir = spec?.outputDir?.orNull?.asFile ?: project.file("src/modMain/generated")
+            val modId = model.modId
+            val datagenClasspath = RuntimeClasspaths.prepareArgFile(
+                project,
+                taskName,
+                project.files(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar)),
+            )
             project.tasks.register(taskName, JavaExec::class.java) {
                 group = "mmp"
                 dependsOn(vanilla.prepareTask, compilation.compileAllTaskName)
@@ -199,14 +212,14 @@ internal object FabricPlatform {
                     outDir.mkdirs()
                 }
                 mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotServer")
-                classpath(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar))
+                datagenClasspath.attachTo(this)
                 jvmArgs(
                     "-Dfabric.development=true",
                     "-Dfabric.side=server",
                     "-Dfabric-api.datagen",
                     "-Dfabric-api.datagen.output-dir=${outDir.absolutePath}",
                 )
-                model.modId?.let { jvmArgs("-Dfabric-api.datagen.modid=$it") }
+                modId?.let { jvmArgs("-Dfabric-api.datagen.modid=$it") }
                 ctx.applyRunOverrides(this, spec)
             }
         }

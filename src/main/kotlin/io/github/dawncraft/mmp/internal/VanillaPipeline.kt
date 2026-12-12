@@ -134,6 +134,7 @@ internal object VanillaPipeline {
         }
         project.configurations.getByName("gameMainCompileOnly").withDependencies {
             materialize()
+            materializeModStub()
             mojangMeta.versionInfo.sharedCompileCoordinates.forEach { add(project.dependencies.create(it)) }
         }
 
