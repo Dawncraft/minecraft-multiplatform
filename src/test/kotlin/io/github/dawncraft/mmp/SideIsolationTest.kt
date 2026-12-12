@@ -60,4 +60,21 @@ class SideIsolationTest {
 
         assertTrue(SideIsolation.findViolations(source, gameForbidden).isEmpty())
     }
+
+    @Test
+    fun `detects same-package declaration without trailing dot while allowing distinct suffixed packages`() {
+        val badPkg = """
+            package net.minecraft.client
+            class SneakyClientAccess
+        """.trimIndent()
+        val violations = SideIsolation.findViolations(badPkg, gameForbidden)
+        assertEquals(1, violations.size)
+        assertEquals("net.minecraft.client", violations[0].prefix)
+
+        val safePkg = """
+            package net.minecraft.client_bridge
+            class SafeBridge
+        """.trimIndent()
+        assertTrue(SideIsolation.findViolations(safePkg, gameForbidden).isEmpty())
+    }
 }

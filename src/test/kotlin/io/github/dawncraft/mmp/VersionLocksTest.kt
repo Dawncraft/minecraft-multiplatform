@@ -29,8 +29,18 @@ class VersionLocksTest {
         } catch (e: GradleException) {
             assertTrue(e.message!!.contains("26.1+"))
         }
+        try {
+            VersionChecks.requireNoObfuscationEra("1.21.5-rc1")
+            fail("expected GradleException for 1.21.5-rc1")
+        } catch (e: GradleException) {
+            assertTrue(e.message!!.contains("26.1+"))
+        }
         VersionChecks.requireNoObfuscationEra("26.1")
+        VersionChecks.requireNoObfuscationEra("26.1-pre1")
+        VersionChecks.requireNoObfuscationEra("26.2-snapshot-1")
         VersionChecks.requireNoObfuscationEra("26.3")
+        VersionChecks.requireNoObfuscationEra("26.4-rc2")
+        VersionChecks.requireNoObfuscationEra("26.4.1")
     }
 
     @Test

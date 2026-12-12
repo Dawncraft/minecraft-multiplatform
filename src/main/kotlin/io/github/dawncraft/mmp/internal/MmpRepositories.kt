@@ -23,6 +23,14 @@ internal object MmpRepositories {
 
         if (model.anyGame) {
             repos.exclusiveContent {
+                model.projectSyntheticRepoDir?.let { projRepo ->
+                    forRepository {
+                        repos.maven {
+                            name = "MmpProjectSynthetic"
+                            url = projRepo.toURI()
+                        }
+                    }
+                }
                 forRepository {
                     repos.maven {
                         name = "MmpSynthetic"
@@ -35,6 +43,15 @@ internal object MmpRepositories {
 
         if (model.isEnabled(PlatformId.FORGE)) {
             val forgeTag = "${model.mcVersion}-${requireNotNull(model.forgeBuild)}"
+            repos.exclusiveContent {
+                forRepository {
+                    repos.maven {
+                        name = "MmpForgeAtOverlay"
+                        url = File(model.projectMmpBuildDir, "transformed/forge-overlay/repo").toURI()
+                    }
+                }
+                filter { includeVersionByRegex("net\\.minecraftforge", "forge", ".+-at\\.[0-9a-f]+") }
+            }
             releaseRepo("MmpMavenizedForge", File(model.caches.rootDir, "mavenizer/forge-$forgeTag/repo").toURI())
         }
 
@@ -52,7 +69,7 @@ internal object MmpRepositories {
         if (model.isEnabled(PlatformId.FABRIC)) {
             releaseRepo("Fabric", URI.create("https://maven.fabricmc.net/"))
         }
-        if (model.anyBukkit || model.isEnabled(PlatformId.VELOCITY)) {
+        if (model.anyBukkit || model.anyProxy) {
             repos.maven {
                 name = "PaperMC"
                 url = URI.create("https://repo.papermc.io/repository/maven-public/")
@@ -67,12 +84,28 @@ internal object MmpRepositories {
                 content { excludeModule("net.minecraftforge", "forge") }
             }
         }
+        val needBungeeSnapshots = model.isEnabled(PlatformId.BUNGEECORD)
         if (model.isEnabled(PlatformId.SPIGOT)) {
-            val localSpigot = File(System.getProperty("user.home"), ".m2/repository/org/spigotmc/spigot-api/${model.spigotApiVersion}")
-            if (localSpigot.isDirectory) {
+            val m2Base = System.getProperty("maven.repo.local")?.takeIf { it.isNotBlank() }?.let(::File)
+                ?: File(System.getProperty("user.home"), ".m2/repository")
+            val localSpigot = File(m2Base, "org/spigotmc/spigot-api/${model.spigotApiVersion}")
+            val localFiles = localSpigot.listFiles().orEmpty()
+            val hasValidLocalSpigot = localSpigot.isDirectory &&
+                localFiles.any { it.extension == "pom" } &&
+                localFiles.any {
+                    it.extension == "jar" && !it.name.endsWith("-sources.jar") && !it.name.endsWith("-javadoc.jar")
+                }
+            if (hasValidLocalSpigot) {
                 repos.exclusiveContent {
                     forRepository { repos.mavenLocal() }
                     filter { includeGroup("org.spigotmc") }
+                }
+                if (needBungeeSnapshots) {
+                    repos.maven {
+                        name = "SpigotSnapshots"
+                        url = URI.create("https://hub.spigotmc.org/nexus/content/repositories/snapshots/")
+                        content { includeGroup("net.md-5") }
+                    }
                 }
             } else {
                 val spigotGroups = listOf("org.spigotmc", "org.bukkit", "net.md-5")
@@ -82,6 +115,12 @@ internal object MmpRepositories {
                     url = URI.create("https://hub.spigotmc.org/nexus/content/repositories/snapshots/")
                     content { spigotGroups.forEach(::includeGroup) }
                 }
+            }
+        } else if (needBungeeSnapshots) {
+            repos.maven {
+                name = "SpigotSnapshots"
+                url = URI.create("https://hub.spigotmc.org/nexus/content/repositories/snapshots/")
+                content { includeGroup("net.md-5") }
             }
         }
         if (model.isEnabled(PlatformId.SPONGE)) {

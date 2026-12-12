@@ -4,8 +4,6 @@ import io.github.dawncraft.mmp.PlatformId
 import io.github.dawncraft.mmp.internal.FileDownloads
 import io.github.dawncraft.mmp.internal.PaperFillMeta
 import io.github.dawncraft.mmp.internal.VanillaPipeline
-import org.gradle.api.tasks.JavaExec
-import org.gradle.api.tasks.bundling.Jar
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -20,46 +18,51 @@ internal object PaperPlatform {
         val paperApi = requireNotNull(model.paperApiVersion)
         val paperBuild = requireNotNull(model.paperBuildNumber)
         val mc = model.mcVersion
+        val caches = model.caches
+        val refresh = model.refreshMeta
+        val launcher = ctx.javaLauncher
+        val serverBundlerJar = vanilla.serverBundlerJar
 
-        val paperclipFile = File(model.caches.gameDir, "paper-$mc-$paperBuild.jar")
-        val workDir = File(model.caches.rootDir, "paper/$mc-$paperBuild")
+        val paperclipFile = File(caches.gameDir, "paper-$mc-$paperBuild.jar")
+        val workDir = File(caches.rootDir, "paper/$mc-$paperBuild")
         val patchedServerFile = File(workDir, "versions/$mc/paper-$mc.jar")
         val patchedLibsDir = File(workDir, "libraries")
 
         val preparePaperTask = project.tasks.register("mmpPreparePaper") {
             group = "mmp"
             dependsOn(vanilla.prepareTask)
-            inputs.properties(mapOf("mc" to mc, "build" to paperBuild, "refresh" to model.refreshMeta))
-            inputs.file(vanilla.serverBundlerJar)
+            inputs.properties(mapOf("mc" to mc, "build" to paperBuild, "refresh" to refresh))
+            inputs.file(serverBundlerJar)
             outputs.file(patchedServerFile)
             outputs.dir(patchedLibsDir)
             doLast {
                 val marker = File(workDir, ".complete")
-                if (!model.refreshMeta && paperclipFile.isFile && patchedServerFile.isFile && marker.isFile) {
-                    VanillaPipeline.installCraftBukkitStub(model.caches.syntheticRepoDir, mc, patchedServerFile)
+                if (!refresh && paperclipFile.isFile && patchedServerFile.isFile && marker.isFile) {
+                    VanillaPipeline.installCraftBukkitStub(caches.syntheticRepoDir, mc, patchedServerFile)
                     return@doLast
                 }
 
-                if (model.refreshMeta || !paperclipFile.isFile) {
+                if (refresh || !paperclipFile.isFile) {
                     val fillUrl = "https://fill.papermc.io/v3/projects/paper/versions/$mc/builds/$paperBuild"
                     val download = PaperFillMeta.parseBuildDownload(
-                        FileDownloads.fetchTextCached(fillUrl, model.caches.metaDir, model.refreshMeta)
+                        FileDownloads.fetchTextCached(fillUrl, caches.metaDir, refresh)
                     )
-                    FileDownloads.download(download.url, paperclipFile, expectedSha256 = download.sha256, refresh = model.refreshMeta)
+                    FileDownloads.download(download.url, paperclipFile, expectedSha256 = download.sha256, refresh = refresh)
                 }
 
                 // Pre-seed Paperclip's vanilla cache so patchonly runs offline without re-downloading Mojang's bundler.
                 val seededVanilla = File(workDir, "cache/mojang_$mc.jar")
-                if (!seededVanilla.isFile) {
+                if (!seededVanilla.isFile && serverBundlerJar.isFile) {
                     seededVanilla.parentFile.mkdirs()
-                    Files.copy(vanilla.serverBundlerJar.toPath(), seededVanilla.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    Files.copy(serverBundlerJar.toPath(), seededVanilla.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 }
 
-                ctx.runJavaTool(workDir, listOf("-Dpaperclip.patchonly=true", "-jar", paperclipFile.absolutePath), "Paperclip patchonly")
+                val javaBin = launcher.get().executablePath.asFile.absolutePath
+                PlatformContext.runJavaTool(javaBin, workDir, listOf("-Dpaperclip.patchonly=true", "-jar", paperclipFile.absolutePath), "Paperclip patchonly")
                 check(patchedServerFile.isFile) { "Paperclip did not produce ${patchedServerFile.absolutePath}" }
                 patchedLibsDir.mkdirs()
                 marker.writeText("$mc-$paperBuild\n")
-                VanillaPipeline.installCraftBukkitStub(model.caches.syntheticRepoDir, mc, patchedServerFile)
+                VanillaPipeline.installCraftBukkitStub(caches.syntheticRepoDir, mc, patchedServerFile, force = refresh)
             }
         }
 
@@ -74,29 +77,20 @@ internal object PaperPlatform {
             compileOnly(paperServerLibs)
         }
 
-        val runDir = ctx.runDir("paper-server")
-        project.tasks.register("paperRunServer", JavaExec::class.java) {
-            group = "mmp"
-            dependsOn(preparePaperTask, "paperJar")
-            javaLauncher.set(ctx.javaLauncher)
-            workingDir(runDir)
-            doFirst {
-                ctx.prepareRunDir(runDir, writeEula = true)
+        ctx.registerPluginServerRun(
+            platform = PlatformId.PAPER,
+            jarDirectoryName = "plugins",
+            extraDependsOn = listOf(preparePaperTask),
+            beforeLaunch = { runDir ->
                 val cachedMojang = runDir.resolve("cache/mojang_$mc.jar")
-                if (!cachedMojang.isFile && vanilla.serverBundlerJar.isFile) {
+                if (!cachedMojang.isFile && serverBundlerJar.isFile) {
                     cachedMojang.parentFile.mkdirs()
-                    Files.copy(vanilla.serverBundlerJar.toPath(), cachedMojang.toPath())
+                    Files.copy(serverBundlerJar.toPath(), cachedMojang.toPath())
                 }
-                val pluginsDir = runDir.resolve("plugins").apply { mkdirs() }
-                Files.copy(
-                    project.tasks.named("paperJar", Jar::class.java).get().archiveFile.get().asFile.toPath(),
-                    pluginsDir.resolve("mmp-paper-plugin.jar").toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
+            },
+        ) {
             mainClass.set("io.papermc.paperclip.Paperclip")
             classpath(project.files(paperclipFile))
-            jvmArgs(model.runJvmArgs)
             args("nogui")
         }
     }

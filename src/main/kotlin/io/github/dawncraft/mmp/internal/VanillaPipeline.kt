@@ -28,9 +28,10 @@ internal object VanillaPipeline {
         if (!model.anyGame) return null
 
         val mc = model.mcVersion
+        val refresh = model.refreshMeta
         val caches = model.caches
         val gameDir = caches.gameDir
-        val mojangMeta = MojangMetaService(mc, caches.metaDir, model.refreshMeta)
+        val mojangMeta = MojangMetaService(mc, caches.metaDir, refresh)
 
         val clientJar = File(gameDir, "client-$mc.jar")
         val serverBundlerJar = File(gameDir, "server-$mc.jar")
@@ -38,29 +39,50 @@ internal object VanillaPipeline {
         val joinedJar = File(gameDir, "joined-$mc.jar")
         val gameSurfaceJar = File(gameDir, "game-$mc-surface.jar")
 
+        var refreshedVanillaOnce = false
         fun materialize() {
+            val force = refresh && !refreshedVanillaOnce
             val repo = caches.syntheticRepoDir
-            val ready = clientJar.isFile && serverBundlerJar.isFile && serverClassesJar.isFile &&
+            val ready = !force && clientJar.isFile && serverBundlerJar.isFile && serverClassesJar.isFile &&
                 joinedJar.isFile && gameSurfaceJar.isFile &&
                 SyntheticRepo.isInstalled(repo, SyntheticRepo.GAME, mc) &&
                 SyntheticRepo.isInstalled(repo, SyntheticRepo.MOD, mc) &&
                 SyntheticRepo.isInstalled(repo, SyntheticRepo.SERVER, mc)
             if (ready) return
+            if (force) refreshedVanillaOnce = true
 
             val info = mojangMeta.versionInfo
             val clientSpec = info.client ?: error("No client jar published for Minecraft $mc")
             val serverSpec = info.server ?: error("No server jar published for Minecraft $mc")
 
-            FileDownloads.download(clientSpec.url, clientJar, expectedSha1 = clientSpec.sha1)
-            FileDownloads.download(serverSpec.url, serverBundlerJar, expectedSha1 = serverSpec.sha1)
+            FileDownloads.download(clientSpec.url, clientJar, expectedSha1 = clientSpec.sha1, refresh = force)
+            FileDownloads.download(serverSpec.url, serverBundlerJar, expectedSha1 = serverSpec.sha1, refresh = force)
 
-            if (!serverClassesJar.isFile) SideJarDiff.extractBundlerServerJar(serverBundlerJar, serverClassesJar)
-            if (!joinedJar.isFile) SideJarDiff.mergeJoinedJar(clientJar, serverClassesJar, joinedJar)
-            if (!gameSurfaceJar.isFile) SideJarDiff.buildGameSurfaceJar(clientJar, serverClassesJar, gameSurfaceJar)
+            if (force || !serverClassesJar.isFile) SideJarDiff.extractBundlerServerJar(serverBundlerJar, serverClassesJar)
+            if (force || !joinedJar.isFile) SideJarDiff.mergeJoinedJar(clientJar, serverClassesJar, joinedJar)
+            if (force || !gameSurfaceJar.isFile) SideJarDiff.buildGameSurfaceJar(clientJar, serverClassesJar, gameSurfaceJar)
 
-            SyntheticRepo.install(repo, SyntheticRepo.GAME, mc, gameSurfaceJar)
-            SyntheticRepo.install(repo, SyntheticRepo.MOD, mc, joinedJar)
-            SyntheticRepo.install(repo, SyntheticRepo.SERVER, mc, serverClassesJar)
+            SyntheticRepo.install(repo, SyntheticRepo.GAME, mc, gameSurfaceJar, force = force)
+            SyntheticRepo.install(repo, SyntheticRepo.MOD, mc, joinedJar, force = force)
+            SyntheticRepo.install(repo, SyntheticRepo.SERVER, mc, serverClassesJar, force = force)
+        }
+
+        val projRepo = model.projectSyntheticRepoDir
+        val stubVer = model.modStubVersion
+        val sharedSpec = model.sharedModSpec
+        var refreshedStubOnce = false
+        fun materializeModStub() {
+            if (projRepo == null) return
+            val force = refresh && !refreshedStubOnce
+            if (!force && SyntheticRepo.isInstalled(projRepo, SyntheticRepo.MOD, stubVer)) return
+            if (force) refreshedStubOnce = true
+            val tmpJar = File(projRepo, "mod-stub-$stubVer.tmp.jar")
+            try {
+                JarBytecodeTransformer.applyClassTweaker(joinedJar, tmpJar, sharedSpec)
+                SyntheticRepo.install(projRepo, SyntheticRepo.MOD, stubVer, tmpJar, force = force)
+            } finally {
+                tmpJar.delete()
+            }
         }
 
         val prepareTask = project.tasks.register("mmpPrepareVanilla") {
@@ -70,8 +92,25 @@ internal object VanillaPipeline {
             doLast { materialize() }
         }
 
+        if (model.projectSyntheticRepoDir != null) {
+            val stubDir = model.projectSyntheticRepoDir.resolve(
+                "${SyntheticRepo.GROUP.replace('.', '/')}/${SyntheticRepo.MOD}/${model.modStubVersion}"
+            )
+            project.tasks.register("mmpPrepareModStub") {
+                group = "mmp"
+                dependsOn(prepareTask)
+                model.sharedModAccessFile?.let { inputs.file(it) }
+                outputs.files(
+                    stubDir.resolve("${SyntheticRepo.MOD}-${model.modStubVersion}.jar"),
+                    stubDir.resolve("${SyntheticRepo.MOD}-${model.modStubVersion}.pom"),
+                )
+                doLast { materializeModStub() }
+            }
+        }
+
         if (System.getProperty("idea.sync.active") == "true") {
             materialize()
+            materializeModStub()
             val cachedCb = model.paperBuildNumber?.let { File(caches.rootDir, "paper/$mc-$it/versions/$mc/paper-$mc.jar") }?.takeIf { it.isFile }
                 ?: File(gameDir, "spigot/$mc/spigot-$mc-unpacked.jar").takeIf { it.isFile }
             if (cachedCb != null) installCraftBukkitStub(caches.syntheticRepoDir, mc, cachedCb)
@@ -88,7 +127,7 @@ internal object VanillaPipeline {
             }
         } else null
 
-        val assetsTask = if (model.anyClient) registerDownloadAssetsTask(project, mojangMeta, caches) else null
+        val assetsTask = if (model.anyClient) registerDownloadAssetsTask(project, mojangMeta, caches, refresh) else null
 
         kotlin.sourceSets.getByName("gameMain").dependencies {
             compileOnly(SyntheticRepo.coordinate(SyntheticRepo.GAME, mc))
@@ -100,10 +139,11 @@ internal object VanillaPipeline {
 
         if (model.anyMod) {
             kotlin.sourceSets.getByName("modMain").dependencies {
-                compileOnly(SyntheticRepo.coordinate(SyntheticRepo.MOD, mc))
+                compileOnly(SyntheticRepo.coordinate(SyntheticRepo.MOD, model.modStubVersion))
             }
             project.configurations.getByName("modMainCompileOnly").withDependencies {
                 materialize()
+                materializeModStub()
                 mojangMeta.versionInfo.clientOnlyCompileCoordinates.forEach { add(project.dependencies.create(it)) }
             }
         }
@@ -132,12 +172,18 @@ internal object VanillaPipeline {
         )
     }
 
-    internal fun installCraftBukkitStub(syntheticRepoDir: File, mcVersion: String, serverJar: File) {
-        if (!serverJar.isFile || SyntheticRepo.isInstalled(syntheticRepoDir, SyntheticRepo.CRAFTBUKKIT, mcVersion)) return
+    internal fun installCraftBukkitStub(
+        syntheticRepoDir: File,
+        mcVersion: String,
+        serverJar: File,
+        force: Boolean = false,
+    ) {
+        if (!serverJar.isFile) return
+        if (!force && SyntheticRepo.isInstalled(syntheticRepoDir, SyntheticRepo.CRAFTBUKKIT, mcVersion)) return
         val tmpStub = File(syntheticRepoDir, "craftbukkit-$mcVersion.tmp.jar")
         try {
             if (SideJarDiff.extractPrefixJar(serverJar, tmpStub, "org/bukkit/craftbukkit/") > 0) {
-                SyntheticRepo.install(syntheticRepoDir, SyntheticRepo.CRAFTBUKKIT, mcVersion, tmpStub)
+                SyntheticRepo.install(syntheticRepoDir, SyntheticRepo.CRAFTBUKKIT, mcVersion, tmpStub, force = force)
             }
         } finally {
             tmpStub.delete()

@@ -1,10 +1,12 @@
 package io.github.dawncraft.mmp.internal
 
 import com.google.gson.Gson
+import com.google.gson.GsonBuilder
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
 
-internal val GSON = Gson()
+internal val GSON: Gson = Gson()
+internal val PRETTY_GSON: Gson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
 
 internal object MojangVersionMeta {
 
@@ -110,6 +112,7 @@ internal object FmlConfigMeta {
         val args: List<String> = emptyList(),
         val jvmArgs: List<String> = emptyList(),
         val env: Map<String, String> = emptyMap(),
+        val props: Map<String, String> = emptyMap(),
     )
 
     private class ConfigDto(
@@ -130,8 +133,18 @@ internal object FmlConfigMeta {
             ?.get(side)
             ?.takeIf { it.main.isNotBlank() }
 
+    fun parseFlatRuns(runsJson: String, side: String): FmlRunTemplate? =
+        runCatching {
+            val root = JsonParser.parseString(runsJson).asJsonObject
+            val entry = root.get(side) ?: return@runCatching null
+            GSON.fromJson(entry, FmlRunTemplate::class.java)
+        }.getOrNull()?.takeIf { it.main.isNotBlank() }
+
+    fun substitute(value: String, vars: Map<String, String>): String =
+        vars.entries.fold(value) { acc, (k, v) -> acc.replace("{$k}", v) }
+
     fun substitute(args: List<String>, vars: Map<String, String>): List<String> =
-        args.map { arg -> vars.entries.fold(arg) { acc, (k, v) -> acc.replace("{$k}", v) } }
+        args.map { substitute(it, vars) }
 }
 
 internal object PaperFillMeta {

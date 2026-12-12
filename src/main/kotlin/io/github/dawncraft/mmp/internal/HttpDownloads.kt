@@ -52,9 +52,9 @@ internal object FileDownloads {
         expectedSha256: String? = null,
         refresh: Boolean = false,
     ): File {
-        if (refresh && dest.isFile) dest.delete()
         val sha1 = expectedSha1?.takeIf { it.isNotBlank() }?.lowercase()
         val sha256 = expectedSha256?.takeIf { it.isNotBlank() }?.lowercase()
+        if (refresh && sha1 == null && sha256 == null && dest.isFile) dest.delete()
         if (dest.isFile &&
             (sha1 == null || hash(dest, "SHA-1") == sha1) &&
             (sha256 == null || hash(dest, "SHA-256") == sha256)
@@ -115,13 +115,17 @@ internal fun registerDownloadAssetsTask(
     project: Project,
     mojangMeta: MojangMetaService,
     caches: MmpCacheLayout,
+    refresh: Boolean = false,
 ): TaskProvider<Task> = project.tasks.register("mmpDownloadAssets") {
     group = "mmp"
     doLast {
         val info = mojangMeta.versionInfo
         val root = caches.assetsDir(info.assetIndexId)
         val indexFile = root.resolve("indexes/${info.assetIndexId}.json")
-        FileDownloads.download(info.assetIndex.url, indexFile, expectedSha1 = info.assetIndex.sha1)
+        val completeMarker = root.resolve("indexes/${info.assetIndexId}.complete")
+        if (!refresh && completeMarker.isFile && indexFile.isFile) return@doLast
+
+        FileDownloads.download(info.assetIndex.url, indexFile, expectedSha1 = info.assetIndex.sha1, refresh = refresh)
 
         val objects = JsonParser.parseString(indexFile.readText()).asJsonObject.getAsJsonObject("objects")
             ?: error("Missing 'objects' in asset index JSON")
@@ -141,5 +145,6 @@ internal fun registerDownloadAssetsTask(
         } finally {
             pool.shutdown()
         }
+        completeMarker.writeText("ok\n")
     }
 }

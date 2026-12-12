@@ -2,6 +2,7 @@ package io.github.dawncraft.mmp
 
 import io.github.dawncraft.mmp.internal.BuildModel
 import io.github.dawncraft.mmp.internal.KotlinPackaging
+import io.github.dawncraft.mmp.internal.MixinSupport
 import io.github.dawncraft.mmp.internal.MmpRepositories
 import io.github.dawncraft.mmp.internal.ResourceTokens
 import io.github.dawncraft.mmp.internal.SideIsolation
@@ -35,6 +36,7 @@ class MmpPlugin : Plugin<Project> {
         val kotlin = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
         extension = project.extensions.create("minecraft", MinecraftExtension::class.java, project)
         extension.onPlatformEnabled = { platform -> SourceSetGraph.ensureBranch(kotlin, platform) }
+        KotlinPackaging.precreateConfigurations(project)
 
         project.tasks.matching { it.name == SideIsolation.KGP_CHECK_TASK }
             .configureEach { enabled = false }
@@ -70,6 +72,8 @@ class MmpPlugin : Plugin<Project> {
 
         ResourceTokens.wireProcessResources(project, model)
         KotlinPackaging.wireAll(project, model)
-        ToolingTasks.registerIdeRuns(project)
+        MixinSupport.wireSharedModJava(project, kotlin, model)
+        MixinSupport.wireMixinManifestsAndChecks(project, model)
+        ToolingTasks.registerIdeRuns(project, ctx.registeredRunTasks)
     }
 }

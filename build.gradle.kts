@@ -15,6 +15,8 @@ repositories {
 dependencies {
     implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20")
     implementation("com.google.code.gson:gson:2.14.0")
+    implementation("org.ow2.asm:asm:9.11")
+    implementation("org.ow2.asm:asm-commons:9.11")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation(gradleTestKit())

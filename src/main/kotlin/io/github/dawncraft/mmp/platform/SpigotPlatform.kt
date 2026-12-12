@@ -4,11 +4,7 @@ import io.github.dawncraft.mmp.PlatformId
 import io.github.dawncraft.mmp.internal.FileDownloads
 import io.github.dawncraft.mmp.internal.SideJarDiff
 import io.github.dawncraft.mmp.internal.VanillaPipeline
-import org.gradle.api.tasks.JavaExec
-import org.gradle.api.tasks.bundling.Jar
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 internal object SpigotPlatform {
 
@@ -21,6 +17,9 @@ internal object SpigotPlatform {
         ctx.target(PlatformId.SPIGOT)
         val spigotApi = requireNotNull(model.spigotApiVersion)
         val mc = model.mcVersion
+        val refresh = model.refreshMeta
+        val syntheticRepoDir = model.caches.syntheticRepoDir
+        val launcher = ctx.javaLauncher
 
         val spigotWorkDir = File(model.caches.gameDir, "spigot/$mc")
         val buildToolsFile = File(model.caches.gameDir, "BuildTools.jar")
@@ -30,27 +29,31 @@ internal object SpigotPlatform {
 
         val prepareSpigotTask = project.tasks.register("mmpPrepareSpigot") {
             group = "mmp"
-            inputs.property("mc", mc)
+            inputs.properties(mapOf("mc" to mc, "refresh" to refresh))
             outputs.file(unpackedServerFile)
             outputs.dir(unpackedLibsDir)
             doLast {
-                if (unpackedServerFile.isFile && !unpackedLibsDir.listFiles { f -> f.extension == "jar" }.isNullOrEmpty()) {
-                    VanillaPipeline.installCraftBukkitStub(model.caches.syntheticRepoDir, mc, unpackedServerFile)
+                if (!refresh && unpackedServerFile.isFile && !unpackedLibsDir.listFiles { f -> f.extension == "jar" }.isNullOrEmpty()) {
+                    VanillaPipeline.installCraftBukkitStub(syntheticRepoDir, mc, unpackedServerFile)
                     return@doLast
                 }
 
-                if (!bundlerFile.isFile) {
-                    if (!buildToolsFile.isFile) FileDownloads.download(BUILD_TOOLS_URL, buildToolsFile)
+                if (refresh || !bundlerFile.isFile) {
+                    FileDownloads.download(BUILD_TOOLS_URL, buildToolsFile, refresh = refresh)
                     spigotWorkDir.mkdirs()
-                    ctx.runJavaTool(spigotWorkDir, listOf("-jar", buildToolsFile.absolutePath, "--rev", mc), "Spigot BuildTools")
+                    val javaBin = launcher.get().executablePath.asFile.absolutePath
+                    PlatformContext.runJavaTool(javaBin, spigotWorkDir, listOf("-jar", buildToolsFile.absolutePath, "--rev", mc), "Spigot BuildTools")
                     check(bundlerFile.isFile) { "BuildTools did not produce ${bundlerFile.absolutePath}" }
                 }
 
-                if (!unpackedServerFile.isFile) SideJarDiff.extractBundlerServerJar(bundlerFile, unpackedServerFile)
-                if (unpackedLibsDir.listFiles { f -> f.extension == "jar" }.isNullOrEmpty()) {
+                if (refresh || !unpackedServerFile.isFile) {
+                    SideJarDiff.extractBundlerServerJar(bundlerFile, unpackedServerFile)
+                }
+                if (refresh || unpackedLibsDir.listFiles { f -> f.extension == "jar" }.isNullOrEmpty()) {
+                    if (refresh && unpackedLibsDir.isDirectory) unpackedLibsDir.deleteRecursively()
                     SideJarDiff.extractBundlerLibraries(bundlerFile, unpackedLibsDir)
                 }
-                VanillaPipeline.installCraftBukkitStub(model.caches.syntheticRepoDir, mc, unpackedServerFile)
+                VanillaPipeline.installCraftBukkitStub(syntheticRepoDir, mc, unpackedServerFile, force = refresh)
             }
         }
 
@@ -65,21 +68,11 @@ internal object SpigotPlatform {
             compileOnly(spigotServerLibs)
         }
 
-        val runDir = ctx.runDir("spigot-server")
-        project.tasks.register("spigotRunServer", JavaExec::class.java) {
-            group = "mmp"
-            dependsOn(prepareSpigotTask, "spigotJar")
-            javaLauncher.set(ctx.javaLauncher)
-            workingDir(runDir)
-            doFirst {
-                ctx.prepareRunDir(runDir, writeEula = true)
-                val pluginsDir = runDir.resolve("plugins").apply { mkdirs() }
-                Files.copy(
-                    project.tasks.named("spigotJar", Jar::class.java).get().archiveFile.get().asFile.toPath(),
-                    pluginsDir.resolve("mmp-spigot-plugin.jar").toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }
+        ctx.registerPluginServerRun(
+            platform = PlatformId.SPIGOT,
+            jarDirectoryName = "plugins",
+            extraDependsOn = listOf(prepareSpigotTask),
+        ) {
             mainClass.set("org.bukkit.craftbukkit.Main")
             classpath(
                 project.files(unpackedServerFile),
@@ -87,7 +80,6 @@ internal object SpigotPlatform {
             )
             // Skips CraftBukkit's build-age check, which fails on BuildTools' reproducible ISO Implementation-Vendor.
             jvmArgs("-DIReallyKnowWhatIAmDoingISwear")
-            jvmArgs(model.runJvmArgs)
             args("nogui")
         }
     }

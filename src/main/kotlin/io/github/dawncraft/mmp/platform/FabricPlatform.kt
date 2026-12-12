@@ -1,12 +1,19 @@
 package io.github.dawncraft.mmp.platform
 
 import io.github.dawncraft.mmp.PlatformId
+import io.github.dawncraft.mmp.internal.AccessWidenerParser
 import io.github.dawncraft.mmp.internal.FabricProfileMeta
 import io.github.dawncraft.mmp.internal.FileDownloads
+import io.github.dawncraft.mmp.internal.JarBytecodeTransformer
+import io.github.dawncraft.mmp.internal.MixinSupport
+import io.github.dawncraft.mmp.internal.ResourceAugmenter
 import io.github.dawncraft.mmp.internal.RuntimeClasspaths
 import io.github.dawncraft.mmp.internal.Toolchain
+import io.github.dawncraft.mmp.internal.UpstreamAccessScanner
+import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.JavaExec
 import org.gradle.process.CommandLineArgumentProvider
+import java.io.File
 
 internal object FabricPlatform {
 
@@ -27,6 +34,59 @@ internal object FabricPlatform {
             }
         }
 
+        val accessFiles = listOfNotNull(model.sharedModAccessFile, model.fabricAccessFile)
+        val upstreamJars = MixinSupport.resolveUserModDependencyJars(project, PlatformId.FABRIC)
+        val upstreamSpec = UpstreamAccessScanner.scanFabricTransitive(upstreamJars)
+        val compileGameJar = if (accessFiles.isEmpty() && upstreamSpec.isEmpty) {
+            project.files(vanilla.joinedJar).builtBy(vanilla.prepareTask)
+        } else {
+            val ownSpec = model.fabricAccessFile?.let { model.sharedModSpec.merge(AccessWidenerParser.parse(it)) }
+                ?: model.sharedModSpec
+            val mergedSpec = ownSpec.merge(upstreamSpec)
+            val extraKeys = if (upstreamSpec.isEmpty) emptyList() else listOf(upstreamSpec.toAccessWidenerOrClassTweakerText())
+            val hash = JarBytecodeTransformer.computeHash(model.mcVersion, accessFiles, extraKeys)
+            val widenedJar = File(model.projectMmpBuildDir, "transformed/fabric-$hash/joined-${model.mcVersion}-widened.jar")
+            val transformTask = project.tasks.register("mmpFabricTransformGame") {
+                group = "mmp"
+                dependsOn(vanilla.prepareTask)
+                inputs.files(accessFiles)
+                if (extraKeys.isNotEmpty()) inputs.property("upstreamAw", extraKeys.single())
+                inputs.file(vanilla.joinedJar)
+                outputs.file(widenedJar)
+                doLast {
+                    JarBytecodeTransformer.applyClassTweaker(vanilla.joinedJar, widenedJar, mergedSpec)
+                }
+            }
+            if (System.getProperty("idea.sync.active") == "true" && vanilla.joinedJar.isFile && !widenedJar.isFile) {
+                JarBytecodeTransformer.applyClassTweaker(vanilla.joinedJar, widenedJar, mergedSpec)
+            }
+
+            if (accessFiles.isNotEmpty()) {
+                val resourceRoots = ctx.resourceRootsFor(target)
+                val fallbackPrefix = model.modId ?: project.name
+                project.tasks.matching { it.name == "fabricProcessResources" }
+                    .withType(Copy::class.java)
+                    .configureEach {
+                        inputs.files(accessFiles)
+                        doLast {
+                            val dest = destinationDir
+                            val awResPath = if (accessFiles.size == 1) {
+                                val single = accessFiles.single()
+                                PlatformContext.stageResourceFile(resourceRoots, single, dest, single.name)
+                            } else {
+                                val ext = if (ownSpec.hasClassTweakerFeatures) "classtweaker" else "accesswidener"
+                                val mergedName = "$fallbackPrefix-mmp.$ext"
+                                File(dest, mergedName).writeText(ownSpec.toAccessWidenerOrClassTweakerText())
+                                mergedName
+                            }
+                            ResourceAugmenter.ensureFabricAccessWidener(File(dest, "fabric.mod.json"), awResPath)
+                        }
+                    }
+            }
+
+            project.files(widenedJar).builtBy(transformTask)
+        }
+
         ctx.kotlin.sourceSets.getByName(PlatformId.FABRIC.sourceSetName).dependencies {
             implementation("net.fabricmc:fabric-loader:$loaderVersion")
             implementation("org.slf4j:slf4j-api:${Toolchain.SLF4J}")
@@ -34,69 +94,121 @@ internal object FabricPlatform {
                 implementation("net.fabricmc:fabric-language-kotlin:${model.flkVersion}")
             }
             compileOnly(project.files(loaderProfileLibs))
-            compileOnly(project.files(vanilla.joinedJar).builtBy(vanilla.prepareTask))
+            compileOnly(compileGameJar)
         }
 
         val compilation = target.compilations.getByName("main")
         val modOutputs = ctx.modOutputs(target)
+        val runs = model.runsFor(PlatformId.FABRIC)
 
-        project.tasks.register("fabricRunServer", JavaExec::class.java) {
-            group = "mmp"
-            dependsOn(vanilla.prepareTask, compilation.compileKotlinTaskName, "fabricProcessResources")
-            javaLauncher.set(ctx.javaLauncher)
-            val dir = ctx.runDir("fabric-server")
-            workingDir(dir)
-            doFirst { ctx.prepareRunDir(dir, writeEula = true) }
-            mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotServer")
-            classpath(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar))
-            jvmArgs("-Dfabric.development=true", "-Dfabric.side=server")
-            jvmArgs(model.runJvmArgs)
-            args("nogui")
+        if (runs.isEnabled("server", defaultEnabled = true)) {
+            val spec = runs.specOrNull("server")
+            val taskName = "fabricRunServer"
+            ctx.recordRunTask(taskName)
+            val dir = ctx.runDir("fabric-server", spec)
+            val writeEula = ctx.effectiveEula(defaultWriteEula = true, spec)
+            val devPlugins = spec?.devPlugins
+            project.tasks.register(taskName, JavaExec::class.java) {
+                group = "mmp"
+                dependsOn(vanilla.prepareTask, compilation.compileAllTaskName)
+                javaLauncher.set(ctx.javaLauncher)
+                workingDir(dir)
+                doFirst {
+                    PlatformContext.prepareRunDir(dir, writeEula = writeEula)
+                    PlatformContext.copyDevPluginFiles(devPlugins, dir.resolve("mods"))
+                }
+                mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotServer")
+                classpath(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar))
+                jvmArgs("-Dfabric.development=true", "-Dfabric.side=server")
+                args("nogui")
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(loaderProfileLibs))
+                ctx.applyRunOverrides(this, spec)
+            }
         }
 
-        val clientRuntimeLibs = requireNotNull(vanilla.clientRuntimeLibs)
-        val assetsTask = requireNotNull(vanilla.assetsTask)
-        val nativesDir = project.layout.buildDirectory.dir("mmp/natives/${model.mcVersion}").get().asFile
+        if (runs.isEnabled("client", defaultEnabled = true)) {
+            val spec = runs.specOrNull("client")
+            val taskName = "fabricRunClient"
+            ctx.recordRunTask(taskName)
+            val clientRuntimeLibs = project.files(requireNotNull(vanilla.clientRuntimeLibs))
+            val assetsTask = requireNotNull(vanilla.assetsTask)
+            val nativesDir = project.layout.buildDirectory.dir("mmp/natives/${model.mcVersion}").get().asFile
+            val dir = ctx.runDir("fabric-client", spec)
+            val writeEula = ctx.effectiveEula(defaultWriteEula = false, spec)
+            val devPlugins = spec?.devPlugins
+            val mcVer = model.mcVersion
+            val caches = model.caches
+            val mojangMeta = vanilla.mojangMeta
 
-        val wrappedClientClasspath = RuntimeClasspaths.wrap(
-            project,
-            "fabricRunClient",
-            project.files(
-                loaderProfileLibs,
-                compilation.runtimeDependencyFiles,
-                modOutputs,
-                project.files(vanilla.clientJar),
-                clientRuntimeLibs,
-            ),
-        )
-
-        project.tasks.register("fabricRunClient", JavaExec::class.java) {
-            group = "mmp"
-            dependsOn(vanilla.prepareTask, assetsTask, compilation.compileKotlinTaskName, "fabricProcessResources")
-            javaLauncher.set(ctx.javaLauncher)
-            val dir = ctx.runDir("fabric-client")
-            workingDir(dir)
-            doFirst {
-                ctx.prepareRunDir(dir, writeEula = false)
-                ctx.extractNatives(clientRuntimeLibs, nativesDir)
-            }
-            mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotClient")
-            classpath(wrappedClientClasspath)
-            jvmArgs("-Dfabric.development=true", "-Dfabric.side=client")
-            jvmArgs("-Djava.library.path=${nativesDir.absolutePath}")
-            jvmArgs(model.runJvmArgs)
-            argumentProviders.add(
-                CommandLineArgumentProvider {
-                    val info = vanilla.mojangMeta.versionInfo
-                    listOf(
-                        "--username", "Dev",
-                        "--version", model.mcVersion,
-                        "--assetIndex", info.assetIndexId,
-                        "--assetsDir", model.caches.assetsDir(info.assetIndexId).absolutePath,
-                        "--accessToken", "0",
-                    )
-                }
+            val wrappedClientClasspath = RuntimeClasspaths.wrap(
+                project,
+                taskName,
+                project.files(
+                    loaderProfileLibs,
+                    compilation.runtimeDependencyFiles,
+                    modOutputs,
+                    project.files(vanilla.clientJar),
+                    clientRuntimeLibs,
+                ),
             )
+
+            project.tasks.register(taskName, JavaExec::class.java) {
+                group = "mmp"
+                dependsOn(vanilla.prepareTask, assetsTask, compilation.compileAllTaskName)
+                javaLauncher.set(ctx.javaLauncher)
+                workingDir(dir)
+                doFirst {
+                    PlatformContext.prepareRunDir(dir, writeEula = writeEula)
+                    PlatformContext.copyDevPluginFiles(devPlugins, dir.resolve("mods"))
+                    PlatformContext.extractNatives(clientRuntimeLibs, nativesDir)
+                }
+                mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotClient")
+                classpath(wrappedClientClasspath)
+                jvmArgs("-Dfabric.development=true", "-Dfabric.side=client")
+                jvmArgs("-Djava.library.path=${nativesDir.absolutePath}")
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(loaderProfileLibs))
+                argumentProviders.add(
+                    CommandLineArgumentProvider {
+                        val info = mojangMeta.versionInfo
+                        listOf(
+                            "--username", "Dev",
+                            "--version", mcVer,
+                            "--assetIndex", info.assetIndexId,
+                            "--assetsDir", caches.assetsDir(info.assetIndexId).absolutePath,
+                            "--accessToken", "0",
+                        )
+                    }
+                )
+                ctx.applyRunOverrides(this, spec)
+            }
+        }
+
+        if (runs.isEnabled("datagen", defaultEnabled = false)) {
+            val spec = runs.specOrNull("datagen")
+            val taskName = "fabricRunDatagen"
+            ctx.recordRunTask(taskName)
+            val dir = ctx.runDir("fabric-datagen", spec)
+            val outDir = spec?.outputDir?.orNull?.asFile ?: project.file("src/modMain/generated")
+            project.tasks.register(taskName, JavaExec::class.java) {
+                group = "mmp"
+                dependsOn(vanilla.prepareTask, compilation.compileAllTaskName)
+                javaLauncher.set(ctx.javaLauncher)
+                workingDir(dir)
+                doFirst {
+                    PlatformContext.prepareRunDir(dir, writeEula = false)
+                    outDir.mkdirs()
+                }
+                mainClass.set("net.fabricmc.loader.impl.launch.knot.KnotServer")
+                classpath(loaderProfileLibs, compilation.runtimeDependencyFiles, modOutputs, project.files(vanilla.serverBundlerJar))
+                jvmArgs(
+                    "-Dfabric.development=true",
+                    "-Dfabric.side=server",
+                    "-Dfabric-api.datagen",
+                    "-Dfabric-api.datagen.output-dir=${outDir.absolutePath}",
+                )
+                model.modId?.let { jvmArgs("-Dfabric-api.datagen.modid=$it") }
+                ctx.applyRunOverrides(this, spec)
+            }
         }
     }
 }

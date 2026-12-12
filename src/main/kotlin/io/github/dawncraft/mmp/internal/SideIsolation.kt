@@ -5,6 +5,8 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 internal object SideIsolation {
 
@@ -12,19 +14,30 @@ internal object SideIsolation {
 
     data class Violation(val line: Int, val prefix: String, val snippet: String)
 
-    fun registerSanityCheck(project: Project): TaskProvider<Task> =
-        project.tasks.register("mmpSanityCheck") {
+    fun registerSanityCheck(project: Project): TaskProvider<Task> {
+        val kgpCheckState = AtomicReference("OK")
+        project.gradle.projectsEvaluated {
+            val check = project.tasks.findByName(KGP_CHECK_TASK)
+            kgpCheckState.set(
+                when {
+                    check == null -> "MISSING"
+                    check.enabled -> "ENABLED"
+                    else -> "OK"
+                }
+            )
+        }
+        return project.tasks.register("mmpSanityCheck") {
             group = "mmp"
             doLast {
-                val check = project.tasks.findByName(KGP_CHECK_TASK)
-                    ?: throw GradleException(
+                when (kgpCheckState.get()) {
+                    "MISSING" -> throw GradleException(
                         "KGP task '$KGP_CHECK_TASK' not found — this KGP version requires MMP adaptation."
                     )
-                if (check.enabled) {
-                    throw GradleException("KGP task '$KGP_CHECK_TASK' is still enabled.")
+                    "ENABLED" -> throw GradleException("KGP task '$KGP_CHECK_TASK' is still enabled.")
                 }
             }
         }
+    }
 
     fun registerBoundaryCheck(project: Project, kotlin: KotlinMultiplatformExtension) {
         val mcPkg = "net.minecraft"
@@ -37,19 +50,29 @@ internal object SideIsolation {
             "pluginMain" to listOf(clientPkg),
             "bukkitMain" to listOf(clientPkg),
         )
+        val projectDir = project.projectDir
+        val resolvedDirs: List<Triple<String, List<String>, Set<File>>> = rules.mapNotNull { (setName, forbidden) ->
+            val ss = kotlin.sourceSets.findByName(setName) ?: return@mapNotNull null
+            Triple(setName, forbidden, ss.kotlin.srcDirs.toSet())
+        }
+        val sourceTree = project.files(resolvedDirs.flatMap { it.third }).asFileTree.matching {
+            include("**/*.kt", "**/*.java")
+        }
+        val stampFile = project.layout.buildDirectory.file("mmp/side-isolation.ok")
 
         val scanTask = project.tasks.register("mmpCheckSideIsolation") {
             group = "mmp"
+            inputs.files(sourceTree)
+            outputs.file(stampFile)
             doLast {
                 val offenders = mutableListOf<String>()
-                for ((setName, forbidden) in rules) {
-                    val sourceSet = kotlin.sourceSets.findByName(setName) ?: continue
-                    sourceSet.kotlin.srcDirs.filter { it.isDirectory }.forEach { root ->
+                for ((setName, forbidden, srcDirs) in resolvedDirs) {
+                    srcDirs.filter { it.isDirectory }.forEach { root ->
                         root.walkTopDown()
                             .filter { it.isFile && (it.extension == "kt" || it.extension == "java") }
                             .forEach { file ->
                                 findViolations(file.readText(), forbidden).forEach { v ->
-                                    offenders += "${file.relativeTo(project.projectDir)}:${v.line}: " +
+                                    offenders += "${file.relativeTo(projectDir)}:${v.line}: " +
                                         "'${v.snippet}' (${v.prefix}.* forbidden in $setName)"
                                 }
                             }
@@ -60,6 +83,10 @@ internal object SideIsolation {
                         "Side isolation violation:\n" + offenders.joinToString("\n") { "  $it" }
                     )
                 }
+                stampFile.get().asFile.apply {
+                    parentFile.mkdirs()
+                    writeText("ok\n")
+                }
             }
         }
 
@@ -69,7 +96,7 @@ internal object SideIsolation {
     internal fun findViolations(source: String, forbiddenPrefixes: List<String>): List<Violation> {
         val stripped = stripCommentsAndStrings(source)
         val regexes = forbiddenPrefixes.map { prefix ->
-            prefix to Regex("""(?<![A-Za-z0-9_$.])${Regex.escape(prefix)}\.""")
+            prefix to Regex("""(?<![A-Za-z0-9_$.])${Regex.escape(prefix)}(?:\.|\b)""")
         }
         val rawLines = source.lines()
         val violations = mutableListOf<Violation>()

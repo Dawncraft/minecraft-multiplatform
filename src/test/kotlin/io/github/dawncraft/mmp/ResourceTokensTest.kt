@@ -24,8 +24,9 @@ class ResourceTokensTest {
     }
 
     @Test
-    fun `lines without tokens pass through unchanged`() {
+    fun `lines without tokens pass through unchanged and escaped tokens unescape`() {
         assertEquals("price = \$5 at me@home", ResourceTokens.expand("price = \$5 at me@home", tokens))
+        assertEquals("msg = \${player} tag = @role@", ResourceTokens.expand("msg = \\\${player} tag = \\@role@", tokens))
         assertEquals("", ResourceTokens.expand("", tokens))
     }
 

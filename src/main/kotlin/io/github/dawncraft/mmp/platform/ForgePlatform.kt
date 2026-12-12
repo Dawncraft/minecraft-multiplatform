@@ -1,11 +1,19 @@
 package io.github.dawncraft.mmp.platform
 
 import io.github.dawncraft.mmp.PlatformId
+import io.github.dawncraft.mmp.internal.AccessTransformerParser
+import io.github.dawncraft.mmp.internal.AccessTransformerSpec
+import io.github.dawncraft.mmp.internal.AwToAtTranslator
 import io.github.dawncraft.mmp.internal.CurrentOsDisambiguationRule
 import io.github.dawncraft.mmp.internal.FileDownloads
 import io.github.dawncraft.mmp.internal.FmlConfigMeta
 import io.github.dawncraft.mmp.internal.HostOs
+import io.github.dawncraft.mmp.internal.JarBytecodeTransformer
+import io.github.dawncraft.mmp.internal.MixinSupport
 import io.github.dawncraft.mmp.internal.Toolchain
+import io.github.dawncraft.mmp.internal.UpstreamAccessScanner
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.bundling.Jar
 import org.gradle.process.CommandLineArgumentProvider
@@ -61,50 +69,145 @@ internal object ForgePlatform {
             onlyIf { model.refreshMeta || !markerMetadata.isFile }
         }
 
-        project.dependencies.add("${target.name}MainImplementation", "net.minecraftforge:forge:$versionTag")
-
         val compilation = target.compilations.getByName("main")
+        val upstreamJars = MixinSupport.resolveUserModDependencyJars(project, PlatformId.FORGE)
+        val upstreamAt = UpstreamAccessScanner.scanFmlAccessTransformers(upstreamJars)
+        val sharedAtSpec = AwToAtTranslator.toAccessTransformer(model.sharedModSpec)
+        val ownAtSpec = (listOf(sharedAtSpec) + model.forgeAccessTransformers.map(AccessTransformerParser::parse))
+            .reduce(AccessTransformerSpec::merge)
+        val effectiveAtSpec = ownAtSpec.merge(upstreamAt)
+
+        val (forgeCoordinate, forgeReadyTask) = if (effectiveAtSpec.isEmpty) {
+            "net.minecraftforge:forge:$versionTag" to mavenizerTask
+        } else {
+            val atInputs = model.forgeAccessTransformers + listOfNotNull(model.sharedModAccessFile)
+            val extraKeys = if (upstreamAt.isEmpty) emptyList() else listOf(upstreamAt.toAtText())
+            val effectiveHash = JarBytecodeTransformer.computeHash(versionTag, atInputs, extraKeys)
+            val overlayVer = "$versionTag-at.$effectiveHash"
+            val overlayRepoDir = File(model.projectMmpBuildDir, "transformed/forge-overlay/repo")
+            val overlayModule = overlayRepoDir.resolve("net/minecraftforge/forge/$overlayVer/forge-$overlayVer.module")
+
+            val transformTask = project.tasks.register("mmpForgeTransformAt") {
+                group = "mmp"
+                dependsOn(mavenizerTask)
+                inputs.files(atInputs)
+                if (extraKeys.isNotEmpty()) inputs.property("upstreamAt", extraKeys.single())
+                outputs.file(overlayModule)
+                doLast {
+                    JarBytecodeTransformer.publishForgeOverlayRepo(
+                        baseRepoDir = mavenizerRepo,
+                        baseVersion = versionTag,
+                        overlayRepoDir = overlayRepoDir,
+                        overlayVersion = overlayVer,
+                        atSpec = effectiveAtSpec,
+                    )
+                }
+            }
+
+            if (System.getProperty("idea.sync.active") == "true" && markerMetadata.isFile && !overlayModule.isFile) {
+                JarBytecodeTransformer.publishForgeOverlayRepo(
+                    baseRepoDir = mavenizerRepo,
+                    baseVersion = versionTag,
+                    overlayRepoDir = overlayRepoDir,
+                    overlayVersion = overlayVer,
+                    atSpec = effectiveAtSpec,
+                )
+            }
+
+            if (!ownAtSpec.isEmpty) {
+                val sourceAtFiles = compilation.allKotlinSourceSets
+                    .flatMap { it.resources.srcDirs }
+                    .map { File(it, "META-INF/accesstransformer.cfg") }
+                project.tasks.matching { it.name == "forgeProcessResources" }
+                    .withType(Copy::class.java)
+                    .configureEach {
+                        inputs.files(atInputs)
+                        doLast {
+                            val sourceSpecs = sourceAtFiles.filter { it.isFile }.map(AccessTransformerParser::parse)
+                            val finalSpec = (sourceSpecs + ownAtSpec).reduce(AccessTransformerSpec::merge)
+                            val outAt = File(destinationDir, "META-INF/accesstransformer.cfg")
+                            outAt.parentFile.mkdirs()
+                            outAt.writeText(finalSpec.toAtText())
+                        }
+                    }
+            }
+
+            "net.minecraftforge:forge:$overlayVer" to transformTask
+        }
+
+        project.dependencies.add("${target.name}MainImplementation", forgeCoordinate)
 
         // Dev jar omits JarJar-nested kotlin-stdlib to avoid duplicate module kotlin.stdlib in JPMS layer.
         val devModJar = project.tasks.register("forgeDevModJar", Jar::class.java) {
             group = "mmp"
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
             archiveFileName.set("$modId-forge-dev.jar")
             destinationDirectory.set(project.layout.buildDirectory.dir("mmp/forge"))
             from(compilation.output)
-            dependsOn(mavenizerTask, compilation.compileKotlinTaskName, "forgeProcessResources")
+            dependsOn(forgeReadyTask, compilation.compileAllTaskName)
         }
 
         val consumers = setOf(
             "kmpPartiallyResolvedDependenciesChecker",
             compilation.compileKotlinTaskName,
+            "compileForgeMainJava",
             "forgeJar",
-            "forgeRunServer",
-            "forgeRunClient",
         )
-        project.tasks.matching { it.name in consumers }.configureEach { dependsOn(mavenizerTask) }
+        project.tasks.matching { it.name in consumers }.configureEach { dependsOn(forgeReadyTask) }
 
-        fun fetchUserdevConfig(): String {
+        fun fetchRunTemplate(runName: String): FmlConfigMeta.FmlRunTemplate {
+            if (markerMetadata.isFile) {
+                ZipFile(markerMetadata).use { zip ->
+                    val entry = zip.getEntry("launcher/runs.json")
+                    if (entry != null) {
+                        val parsed = FmlConfigMeta.parseFlatRuns(zip.getInputStream(entry).bufferedReader().readText(), runName)
+                        if (parsed != null) return parsed
+                    }
+                }
+            }
             val userdevFile = FileDownloads.download(
                 "https://maven.minecraftforge.net/net/minecraftforge/forge/$versionTag/forge-$versionTag-userdev.jar",
                 File(model.caches.gameDir, "forge-$versionTag-userdev.jar"),
                 refresh = model.refreshMeta,
             )
-            return ZipFile(userdevFile).use { zip ->
+            val configText = ZipFile(userdevFile).use { zip ->
                 val entry = zip.getEntry("config.json") ?: error("config.json missing from ${userdevFile.name}")
                 zip.getInputStream(entry).bufferedReader().readText()
             }
+            return FmlConfigMeta.parseRun(configText, runName)
+                ?: error("Forge run metadata ($versionTag) missing '$runName' run")
         }
 
         val slimeClasspath = ctx.singleJar("net.minecraftforge:slime-launcher:${Toolchain.SLIME_LAUNCHER}@jar")
         val slimeCacheDir = project.layout.buildDirectory.dir("mmp/forge/slime-cache")
         val runtimeClasspath = project.configurations.getByName("${target.name}MainRuntimeClasspath")
+        val runs = model.runsFor(PlatformId.FORGE)
 
-        fun registerSlimeRun(taskName: String, side: String, writeEula: Boolean) {
+        fun registerSlimeRun(
+            taskName: String,
+            runName: String,
+            launcherSide: String,
+            defaultWriteEula: Boolean,
+            defaultEnabled: Boolean,
+            trailingArgs: List<String> = emptyList(),
+        ) {
+            if (!runs.isEnabled(runName, defaultEnabled)) return
+            val spec = runs.specOrNull(runName)
+            ctx.recordRunTask(taskName)
+            val dir = ctx.runDir("forge-$runName", spec)
+            val writeEula = ctx.effectiveEula(defaultWriteEula, spec)
+            val devPlugins = spec?.devPlugins
+            val userEnvKeys = spec?.environment?.get()?.keys.orEmpty()
+            val extraProgramArgs = spec?.programArgs?.get().orEmpty()
+            val configuredOutDir = spec?.outputDir?.orNull?.asFile
+            val devModArchive = devModJar.flatMap { it.archiveFile }
+            val mojangMeta = vanilla.mojangMeta
+            val cachesRoot = model.caches.rootDir
+
             project.tasks.register(taskName, JavaExec::class.java) {
                 group = "mmp"
-                dependsOn(mavenizerTask, devModJar)
+                dependsOn(forgeReadyTask, devModJar)
                 javaLauncher.set(ctx.javaLauncher)
-                val dir = ctx.runDir("forge-$side")
                 workingDir(dir)
                 // ForgeBootstrap parses java.class.path directly; manifest Class-Path wrapper cannot be used here.
                 classpath(slimeClasspath, runtimeClasspath)
@@ -112,40 +215,49 @@ internal object ForgePlatform {
                 environment("MCP_MAPPINGS", "official")
                 jvmArgumentProviders.add(
                     CommandLineArgumentProvider {
-                        FmlConfigMeta.parseRun(fetchUserdevConfig(), side)?.jvmArgs
-                            ?: error("Forge userdev config.json ($versionTag) missing '$side' run")
+                        val template = fetchRunTemplate(runName)
+                        template.jvmArgs + template.props.map { (k, v) -> "-D$k=$v" }
                     }
                 )
                 jvmArgs("--add-opens", "java.base/java.lang.invoke=ALL-UNNAMED")
-                jvmArgs(model.runJvmArgs)
+                MixinSupport.attachHotSwapAgent(this, model.mixinHotSwap, project.files(runtimeClasspath))
+                ctx.applyRunOverrides(this, spec, includeProgramArgs = false)
                 argumentProviders.add(
                     CommandLineArgumentProvider {
-                        val template = FmlConfigMeta.parseRun(fetchUserdevConfig(), side)
-                            ?: error("Forge userdev config.json ($versionTag) missing '$side' run")
-                        val indexId = vanilla.mojangMeta.versionInfo.assetIndexId
-                        val assetsDir = File(model.caches.rootDir, "slime-assets/$indexId")
+                        val template = fetchRunTemplate(runName)
+                        val indexId = mojangMeta.versionInfo.assetIndexId
+                        val assetsDir = File(cachesRoot, "slime-assets/$indexId")
                         val vars = mapOf("asset_index" to indexId, "assets_root" to assetsDir.absolutePath)
+                        val dataOutputArgs = if ((runName == "data" || runName == "clientData") && configuredOutDir != null &&
+                            "--output" !in extraProgramArgs && "--output" !in template.args
+                        ) {
+                            listOf("--output", configuredOutDir.absolutePath)
+                        } else emptyList()
                         buildList {
                             addAll(
                                 listOf(
-                                    "--launcher-side", side,
+                                    "--launcher-side", launcherSide,
                                     "--main", template.main,
                                     "--cache", slimeCacheDir.get().asFile.absolutePath,
                                     "--metadata", markerMetadata.absolutePath,
                                 )
                             )
-                            if (side == "client") addAll(listOf("--assets", assetsDir.absolutePath))
+                            if (launcherSide == "client") addAll(listOf("--assets", assetsDir.absolutePath))
                             add("--")
                             addAll(FmlConfigMeta.substitute(template.args, vars))
-                            if (side == "server") add("nogui")
+                            addAll(trailingArgs)
+                            addAll(dataOutputArgs)
+                            addAll(extraProgramArgs)
                         }
                     }
                 )
                 doFirst {
-                    ctx.prepareRunDir(dir, writeEula = writeEula)
+                    PlatformContext.prepareRunDir(dir, writeEula = writeEula)
+                    PlatformContext.applyTemplateEnv(this as JavaExec, fetchRunTemplate(runName).env, mapOf("mcp_mappings" to "official"), userEnvKeys)
                     val modsDir = dir.resolve("mods").apply { mkdirs() }
+                    PlatformContext.copyDevPluginFiles(devPlugins, modsDir)
                     Files.copy(
-                        devModJar.get().archiveFile.get().asFile.toPath(),
+                        devModArchive.get().asFile.toPath(),
                         modsDir.resolve("$modId-forge-dev.jar").toPath(),
                         StandardCopyOption.REPLACE_EXISTING,
                     )
@@ -153,7 +265,10 @@ internal object ForgePlatform {
             }
         }
 
-        registerSlimeRun("forgeRunServer", "server", writeEula = true)
-        registerSlimeRun("forgeRunClient", "client", writeEula = false)
+        registerSlimeRun("forgeRunServer", "server", "server", defaultWriteEula = true, defaultEnabled = true, trailingArgs = listOf("nogui"))
+        registerSlimeRun("forgeRunClient", "client", "client", defaultWriteEula = false, defaultEnabled = true)
+        registerSlimeRun("forgeRunData", "data", "server", defaultWriteEula = false, defaultEnabled = false)
+        registerSlimeRun("forgeRunClientData", "clientData", "client", defaultWriteEula = false, defaultEnabled = false)
+        registerSlimeRun("forgeRunGameTestServer", "gameTestServer", "server", defaultWriteEula = true, defaultEnabled = false)
     }
 }

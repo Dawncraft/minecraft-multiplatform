@@ -2,8 +2,15 @@ package io.github.dawncraft.mmp.internal
 
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.attributes.Category
+import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.java.TargetJvmEnvironment
 import org.gradle.api.file.FileCollection
+import org.gradle.api.model.ObjectFactory
 import org.gradle.api.tasks.TaskProvider
+import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -14,9 +21,33 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
+internal inline fun atomicWrite(target: File, block: (File) -> Unit) {
+    target.parentFile?.mkdirs()
+    val tmp = File(target.parentFile, "${target.name}.part")
+    try {
+        block(tmp)
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        if (tmp.exists()) tmp.delete()
+    }
+}
+
+internal fun Project.detachedSingleJar(notation: String): Configuration =
+    configurations.detachedConfiguration(dependencies.create(notation)).apply { isTransitive = false }
+
+internal fun Configuration.applyJvmRuntimeAttributes(objects: ObjectFactory) {
+    attributes {
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, Usage.JAVA_RUNTIME))
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category::class.java, Category.LIBRARY))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements::class.java, LibraryElements.JAR))
+        attribute(TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE, objects.named(TargetJvmEnvironment::class.java, TargetJvmEnvironment.STANDARD_JVM))
+        attribute(KotlinPlatformType.attribute, KotlinPlatformType.jvm)
+    }
+}
+
 internal object SideJarDiff {
 
-    private fun isSignatureFile(name: String): Boolean =
+    internal fun isSignatureFile(name: String): Boolean =
         name.startsWith("META-INF/") &&
             (name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA"))
 
@@ -96,31 +127,30 @@ internal object SideJarDiff {
         manifest: Manifest? = null,
         accept: (String) -> Boolean,
     ): Int {
-        output.parentFile.mkdirs()
-        val tmp = File(output.parentFile, "${output.name}.part")
-        val seen = HashSet<String>()
         var written = 0
-        ZipOutputStream(tmp.outputStream().buffered()).use { zos ->
-            if (manifest != null) {
-                zos.putNextEntry(ZipEntry("META-INF/MANIFEST.MF"))
-                manifest.write(zos)
-                zos.closeEntry()
-                seen += "META-INF/MANIFEST.MF"
-            }
-            for (src in sources) {
-                ZipFile(src).use { archive ->
-                    for (entry in archive.entries().asSequence()) {
-                        if (entry.isDirectory || isSignatureFile(entry.name)) continue
-                        if (!accept(entry.name) || !seen.add(entry.name)) continue
-                        zos.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
-                        archive.getInputStream(entry).use { it.transferTo(zos) }
-                        zos.closeEntry()
-                        written++
+        atomicWrite(output) { tmp ->
+            val seen = HashSet<String>()
+            ZipOutputStream(tmp.outputStream().buffered()).use { zos ->
+                if (manifest != null) {
+                    zos.putNextEntry(ZipEntry("META-INF/MANIFEST.MF"))
+                    manifest.write(zos)
+                    zos.closeEntry()
+                    seen += "META-INF/MANIFEST.MF"
+                }
+                for (src in sources) {
+                    ZipFile(src).use { archive ->
+                        for (entry in archive.entries().asSequence()) {
+                            if (entry.isDirectory || isSignatureFile(entry.name)) continue
+                            if (!accept(entry.name) || !seen.add(entry.name)) continue
+                            zos.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
+                            archive.getInputStream(entry).use { it.transferTo(zos) }
+                            zos.closeEntry()
+                            written++
+                        }
                     }
                 }
             }
         }
-        Files.move(tmp.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING)
         return written
     }
 }
@@ -131,6 +161,8 @@ internal object SyntheticRepo {
     const val MOD = "minecraft-mod"
     const val SERVER = "minecraft-server"
     const val CRAFTBUKKIT = "craftbukkit-contract"
+    const val MIXIN = "mixin-contract"
+    const val MIXIN_EXTRAS = "mixinextras-contract"
 
     fun coordinate(artifactId: String, mcVersion: String): String = "$GROUP:$artifactId:$mcVersion"
 
@@ -140,10 +172,10 @@ internal object SyntheticRepo {
             dir.resolve("$artifactId-$mcVersion.pom").isFile
     }
 
-    fun install(repoDir: File, artifactId: String, mcVersion: String, sourceJar: File) {
+    fun install(repoDir: File, artifactId: String, mcVersion: String, sourceJar: File, force: Boolean = false) {
         val dir = repoDir.resolve("${GROUP.replace('.', '/')}/$artifactId/$mcVersion").apply { mkdirs() }
         val targetJar = dir.resolve("$artifactId-$mcVersion.jar")
-        if (!targetJar.isFile || targetJar.length() != sourceJar.length()) {
+        if (force || !targetJar.isFile || targetJar.length() != sourceJar.length()) {
             Files.copy(sourceJar.toPath(), targetJar.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
         val pom = dir.resolve("$artifactId-$mcVersion.pom")
@@ -176,10 +208,9 @@ internal object RuntimeClasspaths {
             inputs.files(files)
             outputs.file(wrapper)
             doLast {
-                val out = wrapper.get().asFile.apply { parentFile.mkdirs() }
-                val tmp = File(out.parentFile, "${out.name}.part")
-                JarOutputStream(tmp.outputStream().buffered(), manifestFor(files.files.toList())).use { it.finish() }
-                Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                atomicWrite(wrapper.get().asFile) { tmp ->
+                    JarOutputStream(tmp.outputStream().buffered(), manifestFor(files.files.toList())).use { it.finish() }
+                }
             }
         }
         return project.files(wrapper).builtBy(task)

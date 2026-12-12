@@ -5,9 +5,12 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.jvm.toolchain.JavaToolchainService
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinSourceSet
 import org.jetbrains.kotlin.gradle.targets.jvm.KotlinJvmTarget
+import org.jetbrains.kotlin.gradle.tasks.UsesKotlinJavaToolchain
 
 internal object SourceSetGraph {
 
@@ -73,12 +76,29 @@ internal object SourceSetGraph {
             }
         }
 
+        val toolchains = project.extensions.getByType(JavaToolchainService::class.java)
+        val javaCompiler = toolchains.compilerFor {
+            languageVersion.set(JavaLanguageVersion.of(model.jvmReleaseInt))
+        }
+        val javaLauncher = toolchains.launcherFor {
+            languageVersion.set(JavaLanguageVersion.of(model.jvmReleaseInt))
+        }
+
         target.compilations.all {
-            project.tasks.named(compileKotlinTaskName) { dependsOn(sanityTask) }
+            project.tasks.named(compileKotlinTaskName).configure {
+                dependsOn(sanityTask)
+                if (this is UsesKotlinJavaToolchain) {
+                    kotlinJavaToolchain.toolchain.use(javaLauncher)
+                }
+            }
             val javaTaskName = "compile" + defaultSourceSetName.replaceFirstChar { it.uppercase() } + "Java"
             project.tasks.matching { it.name == javaTaskName }
                 .withType(JavaCompile::class.java)
-                .configureEach { options.release.set(model.jvmReleaseInt) }
+                .configureEach {
+                    this.javaCompiler.set(javaCompiler)
+                    options.encoding = "UTF-8"
+                    options.release.set(model.jvmReleaseInt)
+                }
 
             // Strip IDE synthetic stubs so real targets compile against their own patched NMS jars.
             project.configurations.matching { it.name == compileDependencyConfigurationName }

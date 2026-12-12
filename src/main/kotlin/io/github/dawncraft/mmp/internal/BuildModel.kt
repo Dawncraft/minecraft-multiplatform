@@ -3,6 +3,8 @@ package io.github.dawncraft.mmp.internal
 import io.github.dawncraft.mmp.KotlinRuntimeStrategy
 import io.github.dawncraft.mmp.MinecraftExtension
 import io.github.dawncraft.mmp.PlatformId
+import io.github.dawncraft.mmp.PlatformRunsConfig
+import io.github.dawncraft.mmp.RelocatableConfig
 import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -35,11 +37,11 @@ internal object VersionChecks {
 
     fun requireNoObfuscationEra(version: String) {
         val parts = version.split('.')
-        if (parts.size < 2 || parts.take(2).any { it.toIntOrNull() == null }) {
+        val major = parts.getOrNull(0)?.toIntOrNull()
+        val minor = parts.getOrNull(1)?.substringBefore('-')?.toIntOrNull()
+        if (major == null || minor == null) {
             throw GradleException("Cannot parse Minecraft version '$version' (expected e.g. '26.1' or '26.3')")
         }
-        val major = parts[0].toInt()
-        val minor = parts[1].toInt()
         if (major < 26 || (major == 26 && minor < 1)) {
             throw GradleException("MMP supports Minecraft 26.1+ only (the no-obfuscation era); got '$version'")
         }
@@ -72,7 +74,8 @@ internal class MmpCacheLayout(gradleUserHomeDir: File) {
 }
 
 internal class BuildModel private constructor(
-    private val ext: MinecraftExtension,
+    project: Project,
+    ext: MinecraftExtension,
     val mcVersion: String,
     val modId: String?,
     val jvmTarget: JvmTarget,
@@ -80,14 +83,24 @@ internal class BuildModel private constructor(
     val enabledPlatforms: Set<PlatformId>,
     val caches: MmpCacheLayout,
 ) {
+    val projectMmpBuildDir: File = project.layout.buildDirectory.dir("mmp").get().asFile
     val jvmReleaseInt: Int = jvmTarget.target.toInt()
     val autoRepositories: Boolean = ext.autoRepositories.get()
+    val extraResourceTokens: Map<String, String> = ext.resourceTokens.get()
+    val resourceTokenExcludes: List<String> = ext.resourceTokenExcludes.get()
     val runDirBase: String = ext.runs.dir.get()
     val runEula: Boolean = ext.runs.eula.get()
     val runJvmArgs: List<String> = ext.runs.jvmArgs.get()
 
+    private val runtimeStrategies: Map<PlatformId, KotlinRuntimeStrategy> =
+        PlatformId.entries.associateWith { ext.configFor(it).kotlinRuntime.get() }
+    @Transient
+    private val runsByPlatform: Map<PlatformId, PlatformRunsConfig> =
+        PlatformId.entries.associateWith { ext.configFor(it).runs }
+
     fun isEnabled(platform: PlatformId): Boolean = platform in enabledPlatforms
-    fun runtimeStrategy(platform: PlatformId): KotlinRuntimeStrategy = ext.configFor(platform).kotlinRuntime.get()
+    fun runtimeStrategy(platform: PlatformId): KotlinRuntimeStrategy = runtimeStrategies.getValue(platform)
+    fun runsFor(platform: PlatformId): PlatformRunsConfig = runsByPlatform.getValue(platform)
 
     val anyGame: Boolean = enabledPlatforms.any { it.isGame }
     val anyMod: Boolean = enabledPlatforms.any { it.isMod }
@@ -96,7 +109,39 @@ internal class BuildModel private constructor(
     val anyBukkit: Boolean = enabledPlatforms.any { it.isBukkit }
     val anyProxy: Boolean = enabledPlatforms.any { it.isProxy }
 
-    val fabricLoaderVersion: String? = pinIfEnabled(PlatformId.FABRIC, "\"0.20.1\"")
+    // Mod shared & per-platform bytecode transformation inputs
+    val sharedModAccessFile: File? = ext.mods.resolvedAccessFile()?.also { requireExistingFile(it, "minecraft { mods { accessWidener / classTweaker } }") }
+    val sharedModSpec: ClassTweakerSpec = if (sharedModAccessFile != null) AccessWidenerParser.parse(sharedModAccessFile) else ClassTweakerSpec.EMPTY
+    val mixinHotSwap: Boolean = ext.mods.mixinHotSwap.get()
+
+    val fabricAccessFile: File? = ext.fabric.resolvedAccessFile()?.also { requireExistingFile(it, "minecraft { fabric { accessWidener / classTweaker } }") }
+    val forgeAccessTransformers: List<File> = ext.forge.accessTransformers.files.sortedBy { it.absolutePath }
+        .onEach { requireExistingFile(it, "minecraft { forge { accessTransformers } }") }
+    val forgeMixinConfigs: List<String> = ext.forge.mixinConfigs.get()
+    val neoforgeAccessTransformers: List<File> = ext.neoforge.accessTransformers.files.sortedBy { it.absolutePath }
+        .onEach { requireExistingFile(it, "minecraft { neoforge { accessTransformers } }") }
+    val neoforgeInterfaceInjectionData: List<File> = ext.neoforge.interfaceInjectionData.files.sortedBy { it.absolutePath }
+        .onEach { requireExistingFile(it, "minecraft { neoforge { interfaceInjectionData } }") }
+
+    val pluginRelocations: Map<String, String> = ext.plugins.relocations.get()
+    val proxyRelocations: Map<String, String> = ext.proxies.relocations.get()
+    private val relocationsByPlatform: Map<PlatformId, Map<String, String>> = PlatformId.entries.associateWith { platform ->
+        val cfg = ext.configFor(platform)
+        val platformMap = if (cfg is RelocatableConfig) cfg.relocations.get() else emptyMap()
+        when {
+            platform.isPlugin -> pluginRelocations + platformMap
+            platform.isProxy -> proxyRelocations + platformMap
+            else -> platformMap
+        }
+    }
+    fun relocationsFor(platform: PlatformId): Map<String, String> = relocationsByPlatform.getValue(platform)
+
+    private fun pinIfEnabled(ext: MinecraftExtension, platform: PlatformId, example: String): String? =
+        if (isEnabled(platform)) {
+            requirePinned(ext.configFor(platform).version.orNull, "minecraft { ${platform.targetName} { version } }", example)
+        } else null
+
+    val fabricLoaderVersion: String? = pinIfEnabled(ext, PlatformId.FABRIC, "\"0.20.1\"")
     val flkVersion: String? = if (isEnabled(PlatformId.FABRIC) &&
         runtimeStrategy(PlatformId.FABRIC) == KotlinRuntimeStrategy.ADAPTER
     ) {
@@ -109,13 +154,48 @@ internal class BuildModel private constructor(
             }
     } else null
 
-    val forgeBuild: String? = pinIfEnabled(PlatformId.FORGE, "\"67.0.4\"")
-    val neoforgeVersion: String? = pinIfEnabled(PlatformId.NEOFORGE, "\"0.24-beta\"")?.let { GameVersions.neoforge(mcVersion, it) }
+    val forgeBuild: String? = pinIfEnabled(ext, PlatformId.FORGE, "\"67.0.4\"")
+    val neoforgeVersion: String? = pinIfEnabled(ext, PlatformId.NEOFORGE, "\"0.24-beta\"")?.let { GameVersions.neoforge(mcVersion, it) }
 
-    private val paperPin: String? = pinIfEnabled(PlatformId.PAPER, "\"64-alpha\"")
+    // Layer-2 isolated caches for shared mod stub & Forge AT overlay
+    val sharedModHash: String? = if (anyMod && !sharedModSpec.isEmpty) {
+        JarBytecodeTransformer.computeHash(mcVersion, listOfNotNull(sharedModAccessFile))
+    } else null
+
+    val projectSyntheticRepoDir: File? = if (sharedModHash != null) {
+        File(projectMmpBuildDir, "transformed/synthetic-repo")
+    } else null
+
+    val modStubVersion: String = if (sharedModHash != null) "$mcVersion-$sharedModHash" else mcVersion
+
+    init {
+        for (platform in enabledPlatforms) {
+            val strategy = runtimeStrategy(platform)
+            val invalid = when (strategy) {
+                KotlinRuntimeStrategy.JARJAR -> !platform.isFml
+                KotlinRuntimeStrategy.ADAPTER -> !platform.isMod
+                KotlinRuntimeStrategy.LIBRARIES -> !platform.isBukkit && platform != PlatformId.BUNGEECORD
+                KotlinRuntimeStrategy.BUNDLE, KotlinRuntimeStrategy.NONE -> false
+            }
+            if (invalid) {
+                throw GradleException(
+                    "KotlinRuntimeStrategy.$strategy is not supported on platform '${platform.targetName}'"
+                )
+            }
+        }
+        if (isEnabled(PlatformId.FORGE) && sharedModSpec.injectedInterfaces.isNotEmpty()) {
+            val targets = sharedModSpec.injectedInterfaces.keys.joinToString(", ")
+            throw GradleException(
+                "Shared classTweaker declares 'inject-interface' ($targets), which Forge does not support at compile time. " +
+                    "Move interface injection to fabric { classTweaker } and neoforge { interfaceInjectionData }."
+            )
+        }
+    }
+
+    private val paperPin: String? = pinIfEnabled(ext, PlatformId.PAPER, "\"64-alpha\"")
     val paperApiVersion: String? = paperPin?.let { GameVersions.paperApi(mcVersion, it) }
     val paperBuildNumber: String? = paperPin?.let(GameVersions::paperBuildNumber)
-    val spigotApiVersion: String? = pinIfEnabled(PlatformId.SPIGOT, "\"R0.1-SNAPSHOT\"")?.let { GameVersions.spigotApi(mcVersion, it) }
+    val spigotApiVersion: String? = pinIfEnabled(ext, PlatformId.SPIGOT, "\"R0.1-SNAPSHOT\"")?.let { GameVersions.spigotApi(mcVersion, it) }
 
     val bukkitContractCoordinate: String? = when {
         spigotApiVersion != null -> "org.spigotmc:spigot-api:$spigotApiVersion"
@@ -123,7 +203,7 @@ internal class BuildModel private constructor(
         else -> null
     }
 
-    val spongeApiVersion: String? = pinIfEnabled(PlatformId.SPONGE, "\"22.0.0-SNAPSHOT\"")
+    val spongeApiVersion: String? = pinIfEnabled(ext, PlatformId.SPONGE, "\"22.0.0-SNAPSHOT\"")
     val spongeVanillaVersion: String? = if (isEnabled(PlatformId.SPONGE)) {
         GameVersions.spongeVanilla(
             mcVersion,
@@ -131,13 +211,14 @@ internal class BuildModel private constructor(
         )
     } else null
 
-    val velocityApiVersion: String? = pinIfEnabled(PlatformId.VELOCITY, "\"4.3.1\"")
-    val bungeecordApiVersion: String? = pinIfEnabled(PlatformId.BUNGEECORD, "\"1.21-R0.4\"")
+    val velocityApiVersion: String? = pinIfEnabled(ext, PlatformId.VELOCITY, "\"4.3.1\"")
+    val bungeecordApiVersion: String? = pinIfEnabled(ext, PlatformId.BUNGEECORD, "\"1.21-R0.4\"")
 
-    private fun pinIfEnabled(platform: PlatformId, example: String): String? =
-        if (isEnabled(platform)) {
-            requirePinned(ext.configFor(platform).version.orNull, "minecraft { ${platform.targetName} { version } }", example)
-        } else null
+    private fun requireExistingFile(file: File, setting: String) {
+        if (!file.isFile) {
+            throw GradleException("File configured in $setting does not exist: ${file.absolutePath}")
+        }
+    }
 
     companion object {
         fun resolve(project: Project, ext: MinecraftExtension): BuildModel {
@@ -152,6 +233,7 @@ internal class BuildModel private constructor(
             }
 
             return BuildModel(
+                project = project,
                 ext = ext,
                 mcVersion = mc,
                 modId = modId,

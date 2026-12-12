@@ -69,6 +69,24 @@ class FmlConfigsTest {
     }
 
     @Test
+    fun `parseFlatRuns parses Forge metadata launcher runs json including props`() {
+        val runsJson = """
+            {
+              "data": {
+                "main": "net.minecraftforge.bootstrap.ForgeBootstrap",
+                "args": ["--launchTarget", "forge_userdev_data"],
+                "jvmArgs": ["-XX:StackShadowPages=32"],
+                "props": { "forge.enableGameTest": "true" }
+              }
+            }
+        """.trimIndent()
+        val run = FmlConfigMeta.parseFlatRuns(runsJson, "data")!!
+        assertEquals("net.minecraftforge.bootstrap.ForgeBootstrap", run.main)
+        assertEquals(listOf("--launchTarget", "forge_userdev_data"), run.args)
+        assertEquals(mapOf("forge.enableGameTest" to "true"), run.props)
+    }
+
+    @Test
     fun `parseModdevLibraries merges modules and libraries without false matches`() {
         val moddevJson = """
             {
