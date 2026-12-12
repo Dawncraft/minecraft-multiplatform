@@ -1,0 +1,11 @@
+modLoader = "javafml"
+loaderVersion = "[67,)"
+license = "MIT"
+
+[[mods]]
+modId = "${MOD_ID}"
+version = "${VERSION}"
+displayName = "MMP Demo"
+description = '''Example mod written once, shipped to every MMP platform'''
+authors = "MMP"
+# entry class: com.example.demo.forge.ExampleForgeMod — FML discovers @Mod by annotation

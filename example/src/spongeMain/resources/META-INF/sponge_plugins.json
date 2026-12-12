@@ -1,0 +1,33 @@
+{
+  "loader": {
+    "name": "java_plain",
+    "version": "1.0"
+  },
+  "license": "MIT",
+  "global": {
+    "links": {
+      "homepage": "https://github.com/Dawncraft/minecraft-multiplatform"
+    },
+    "contributors": [
+      {
+        "name": "MMP"
+      }
+    ]
+  },
+  "plugins": [
+    {
+      "id": "${MOD_ID}",
+      "name": "MMP Demo",
+      "version": "${VERSION}",
+      "entrypoint": "com.example.demo.sponge.ExampleSpongePlugin",
+      "description": "Example mod written once, shipped to every MMP platform",
+      "dependencies": [
+        {
+          "id": "spongeapi",
+          "version": "22.0.0",
+          "load-order": "AFTER"
+        }
+      ]
+    }
+  ]
+}

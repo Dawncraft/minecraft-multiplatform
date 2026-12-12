@@ -1,0 +1,192 @@
+package io.github.dawncraft.mmp.internal
+
+import org.gradle.api.Project
+import org.gradle.api.Task
+import org.gradle.api.file.FileCollection
+import org.gradle.api.tasks.TaskProvider
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.jar.Attributes
+import java.util.jar.JarOutputStream
+import java.util.jar.Manifest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+internal object SideJarDiff {
+
+    private fun isSignatureFile(name: String): Boolean =
+        name.startsWith("META-INF/") &&
+            (name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA"))
+
+    fun entries(zip: File, prefix: String = ""): Set<String> =
+        ZipFile(zip).use { zf ->
+            zf.entries().asSequence().filter { !it.isDirectory && it.name.startsWith(prefix) }.map { it.name }.toSet()
+        }
+
+    fun exclusiveEntries(ownJar: File, otherJar: File): Set<String> =
+        entries(ownJar) - entries(otherJar)
+
+    fun filterJar(input: File, output: File, excludePrefix: String): Int {
+        var removed = 0
+        transformJars(listOf(input), output) { name ->
+            (!name.startsWith(excludePrefix)).also { keep -> if (!keep) removed++ }
+        }
+        return removed
+    }
+
+    fun extractPrefixJar(input: File, output: File, includePrefix: String): Int =
+        transformJars(listOf(input), output) { it.startsWith(includePrefix) }
+
+    fun mergeJoinedJar(clientJar: File, serverClassesJar: File, output: File) {
+        transformJars(listOf(clientJar, serverClassesJar), output) { true }
+    }
+
+    fun buildGameSurfaceJar(clientJar: File, serverClassesJar: File, output: File) {
+        val serverSet = entries(serverClassesJar)
+        transformJars(listOf(clientJar), output) { name ->
+            name in serverSet && !name.startsWith("net/minecraft/client/")
+        }
+    }
+
+    fun writeDistManifestJar(gameJar: File, clientJar: File, serverJar: File, output: File) {
+        val clientOnly = exclusiveEntries(clientJar, serverJar)
+        val serverOnly = exclusiveEntries(serverJar, clientJar)
+        val manifest = ZipFile(gameJar).use { zf ->
+            zf.getEntry("META-INF/MANIFEST.MF")?.let { zf.getInputStream(it).use(::Manifest) } ?: Manifest()
+        }
+        manifest.mainAttributes.putValue("Minecraft-Dists", "client server")
+        manifest.entries.clear()
+        clientOnly.forEach { manifest.entries.getOrPut(it, ::Attributes).putValue("Minecraft-Dist", "client") }
+        serverOnly.forEach { manifest.entries.getOrPut(it, ::Attributes).putValue("Minecraft-Dist", "server") }
+        transformJars(listOf(gameJar), output, manifest) { true }
+    }
+
+    fun extractBundlerServerJar(bundlerJar: File, output: File) {
+        ZipFile(bundlerJar).use { zip ->
+            val listEntry = zip.getEntry("META-INF/versions.list")
+                ?: error("META-INF/versions.list missing from ${bundlerJar.name}")
+            val innerPath = zip.getInputStream(listEntry).bufferedReader().useLines { lines ->
+                lines.firstOrNull { it.isNotBlank() }?.trim()?.split(Regex("\\s+"))?.last()?.removePrefix("*")
+            } ?: error("Cannot parse META-INF/versions.list in ${bundlerJar.name}")
+            val inner = zip.getEntry("META-INF/versions/$innerPath")
+                ?: error("META-INF/versions/$innerPath missing from ${bundlerJar.name}")
+            output.parentFile.mkdirs()
+            zip.getInputStream(inner).use { Files.copy(it, output.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+        }
+    }
+
+    fun extractBundlerLibraries(bundlerJar: File, libsDir: File) {
+        libsDir.mkdirs()
+        ZipFile(bundlerJar).use { zip ->
+            for (entry in zip.entries().asSequence()) {
+                if (entry.isDirectory || !entry.name.startsWith("META-INF/libraries/") || !entry.name.endsWith(".jar")) continue
+                val dest = File(libsDir, entry.name.substringAfterLast('/'))
+                if (!dest.isFile) {
+                    zip.getInputStream(entry).use { Files.copy(it, dest.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                }
+            }
+        }
+    }
+
+    private fun transformJars(
+        sources: List<File>,
+        output: File,
+        manifest: Manifest? = null,
+        accept: (String) -> Boolean,
+    ): Int {
+        output.parentFile.mkdirs()
+        val tmp = File(output.parentFile, "${output.name}.part")
+        val seen = HashSet<String>()
+        var written = 0
+        ZipOutputStream(tmp.outputStream().buffered()).use { zos ->
+            if (manifest != null) {
+                zos.putNextEntry(ZipEntry("META-INF/MANIFEST.MF"))
+                manifest.write(zos)
+                zos.closeEntry()
+                seen += "META-INF/MANIFEST.MF"
+            }
+            for (src in sources) {
+                ZipFile(src).use { archive ->
+                    for (entry in archive.entries().asSequence()) {
+                        if (entry.isDirectory || isSignatureFile(entry.name)) continue
+                        if (!accept(entry.name) || !seen.add(entry.name)) continue
+                        zos.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
+                        archive.getInputStream(entry).use { it.transferTo(zos) }
+                        zos.closeEntry()
+                        written++
+                    }
+                }
+            }
+        }
+        Files.move(tmp.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        return written
+    }
+}
+
+internal object SyntheticRepo {
+    const val GROUP = "mmp.synthetic"
+    const val GAME = "minecraft-game"
+    const val MOD = "minecraft-mod"
+    const val SERVER = "minecraft-server"
+    const val CRAFTBUKKIT = "craftbukkit-contract"
+
+    fun coordinate(artifactId: String, mcVersion: String): String = "$GROUP:$artifactId:$mcVersion"
+
+    fun isInstalled(repoDir: File, artifactId: String, mcVersion: String): Boolean {
+        val dir = repoDir.resolve("${GROUP.replace('.', '/')}/$artifactId/$mcVersion")
+        return dir.resolve("$artifactId-$mcVersion.jar").isFile &&
+            dir.resolve("$artifactId-$mcVersion.pom").isFile
+    }
+
+    fun install(repoDir: File, artifactId: String, mcVersion: String, sourceJar: File) {
+        val dir = repoDir.resolve("${GROUP.replace('.', '/')}/$artifactId/$mcVersion").apply { mkdirs() }
+        val targetJar = dir.resolve("$artifactId-$mcVersion.jar")
+        if (!targetJar.isFile || targetJar.length() != sourceJar.length()) {
+            Files.copy(sourceJar.toPath(), targetJar.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        val pom = dir.resolve("$artifactId-$mcVersion.pom")
+        if (!pom.isFile) {
+            pom.writeText(
+                """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                  <modelVersion>4.0.0</modelVersion>
+                  <groupId>$GROUP</groupId>
+                  <artifactId>$artifactId</artifactId>
+                  <version>$mcVersion</version>
+                  <packaging>jar</packaging>
+                </project>
+                """.trimIndent() + "\n"
+            )
+        }
+    }
+}
+
+// Collapses long launch classpaths into a single manifest Class-Path jar to stay under Windows ~32k CreateProcess limit.
+internal object RuntimeClasspaths {
+
+    fun wrap(project: Project, name: String, files: FileCollection): FileCollection {
+        val wrapper = project.layout.buildDirectory.file("mmp/classpath/$name.jar")
+        val task: TaskProvider<Task> = project.tasks.register(
+            "mmp${name.replaceFirstChar { it.uppercase() }}ClasspathWrapper"
+        ) {
+            group = "mmp"
+            inputs.files(files)
+            outputs.file(wrapper)
+            doLast {
+                val out = wrapper.get().asFile.apply { parentFile.mkdirs() }
+                val tmp = File(out.parentFile, "${out.name}.part")
+                JarOutputStream(tmp.outputStream().buffered(), manifestFor(files.files.toList())).use { it.finish() }
+                Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+        return project.files(wrapper).builtBy(task)
+    }
+
+    fun manifestFor(entries: List<File>): Manifest = Manifest().apply {
+        mainAttributes[Attributes.Name.MANIFEST_VERSION] = "1.0"
+        mainAttributes[Attributes.Name.CLASS_PATH] = entries.joinToString(" ") { it.toURI().toString() }
+    }
+}

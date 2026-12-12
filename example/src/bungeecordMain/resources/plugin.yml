@@ -1,0 +1,5 @@
+name: ${MOD_ID}
+main: com.example.demo.bungee.ExampleBungeePlugin
+version: '${VERSION}'
+description: Example mod written once, shipped to every MMP platform
+author: MMP

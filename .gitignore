@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+build/
+
+# Kotlin
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Minecraft run directories (game jars, worlds, logs, caches)
+run/
+
+# OS
+.DS_Store
+Thumbs.db

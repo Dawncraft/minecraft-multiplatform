@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "${MOD_ID}",
+  "version": "${VERSION}",
+  "name": "MMP Demo",
+  "description": "Example mod written once, shipped to every MMP platform",
+  "license": "MIT",
+  "contact": {
+    "homepage": "https://github.com/Dawncraft/minecraft-multiplatform"
+  },
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.example.demo.fabric.ExampleFabricMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20",
+    "fabric-language-kotlin": ">=1.14.1",
+    "minecraft": "${MC_VERSION}"
+  },
+  "jars": [
+    {
+      "file": "META-INF/jars/fabric-language-kotlin-${FLK_VERSION}.jar"
+    }
+  ]
+}

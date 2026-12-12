@@ -1,0 +1,7 @@
+{
+  "id": "${MOD_ID}",
+  "name": "MMP Demo",
+  "version": "${VERSION}",
+  "main": "com.example.demo.velocity.ExampleVelocityPlugin",
+  "authors": [ "MMP" ]
+}

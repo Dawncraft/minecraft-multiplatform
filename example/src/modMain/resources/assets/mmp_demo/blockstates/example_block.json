@@ -1,0 +1,7 @@
+{
+  "variants": {
+    "": {
+      "model": "mmp_demo:block/example_block"
+    }
+  }
+}

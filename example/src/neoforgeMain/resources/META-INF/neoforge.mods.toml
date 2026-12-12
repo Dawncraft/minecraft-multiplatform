@@ -1,0 +1,9 @@
+license = "MIT"
+
+[[mods]]
+modId = "${MOD_ID}"
+version = "${VERSION}"
+displayName = "MMP Demo"
+description = '''Example mod written once, shipped to every MMP platform'''
+authors = "MMP"
+# entry class: com.example.demo.neoforge.ExampleNeoForgeMod — FML discovers @Mod by annotation

@@ -1,0 +1,11 @@
+name: ${MOD_ID}
+version: '${VERSION}'
+main: com.example.demo.bukkit.ExampleBukkitPlugin
+api-version: '${MC_VERSION}'
+description: Example mod written once, shipped to every MMP platform
+authors: [MMP]
+website: https://github.com/Dawncraft/minecraft-multiplatform
+# kotlinRuntime = LIBRARIES (the paper/spigot default): the server downloads the
+# Kotlin stdlib at startup from this line — nothing is bundled.
+libraries:
+  - 'org.jetbrains.kotlin:kotlin-stdlib:${KOTLIN_VERSION}'
